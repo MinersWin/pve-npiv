@@ -1,0 +1,11 @@
+Package: pve-npiv
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: all
+Depends: perl, udev, qemu-server, multipath-tools
+Maintainer: Moritz Mantel <admin@moritz-mantel.de>
+Description: Fibre Channel ports for VMs of Proxmox Virtual Environment
+ Gives a virtual machine its own port in a Fibre Channel SAN through N_Port ID
+ virtualization (NPIV) on the adapter of the host. LUNs are zoned and mapped to
+ the port name of the virtual machine, which sees them as SCSI disks.

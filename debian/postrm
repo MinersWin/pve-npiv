@@ -1,0 +1,12 @@
+#!/bin/sh
+# Copyright (c) 2026 Moritz Mantel
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -e
+
+if [ "$1" = remove ]; then
+    rm -rf /run/pve-npiv
+    udevadm control --reload || true
+    if systemctl -q is-active multipathd.service 2>/dev/null; then
+        multipathd reconfigure || true
+    fi
+fi

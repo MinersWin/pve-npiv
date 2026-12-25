@@ -1,0 +1,21 @@
+#!/bin/sh
+# Copyright (c) 2026 Moritz Mantel
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -e
+
+if [ "$1" = remove ]; then
+    # vmids FILE...: the numbers of the VMs
+    vmids() { for f in "$@"; do [ ! -e "$f" ] || basename "$f" .conf; done | tr '\n' ' '; }
+    # shellcheck disable=SC2046
+    vms=$(vmids $(grep -ls "^node: $(hostname -s)$" /etc/pve/pve-npiv/*.conf))
+    if [ -n "$vms" ]; then
+        echo "pve-npiv: the ports of these VMs are logged in on this host: $vms" >&2
+        echo "Stop the VMs, then use 'pve-npiv logout' or 'pve-npiv remove'." >&2
+        exit 1
+    fi
+    vms=$(vmids /etc/pve/pve-npiv/*.conf)
+    if [ -n "$vms" ]; then
+        echo "pve-npiv: these VMs have virtual ports and will not start here any more: $vms"
+    fi
+    pve-npiv lvm-filter off
+fi
