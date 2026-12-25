@@ -1,0 +1,1132 @@
+#!/usr/bin/perl
+#
+# pve-npiv - give Proxmox VE virtual machines their own Fibre Channel ports
+#
+# Creates one or more virtual ports (NPIV) for a VM on the Fibre Channel
+# adapters of the host and connects the LUNs behind them to the VM as SCSI
+# disks.  Proxmox VE runs this program as hookscript of the VM, to log the
+# ports in before the VM starts and out after it has stopped.
+#
+# Copyright (c) 2026 Moritz Mantel
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+use strict;
+use warnings;
+
+use Errno qw(EBUSY ENOENT);
+use Fcntl qw(:DEFAULT :flock);
+use File::Path qw(make_path);
+use Time::HiRes qw(sleep time);
+
+our $VERSION = '1.0.0';
+
+# Everything is below another directory in the tests
+my $ROOT = $ENV{PVE_NPIV_ROOT} // '';
+
+my $CONF_DIR = "$ROOT/etc/pve/pve-npiv";
+my $VM_DIR = "$ROOT/etc/pve/qemu-server";
+my $NODES_DIR = "$ROOT/etc/pve/nodes";
+my $LVM_CONF = "$ROOT/etc/lvm/lvm.conf";
+my $LINK_DIR = "$ROOT/dev/disk/by-npiv";
+my $RUN_DIR = "$ROOT/run/pve-npiv";
+my $FC_HOST = "$ROOT/sys/class/fc_host";
+my $FC_VPORT = "$ROOT/sys/class/fc_vports";
+my $FC_RPORT = "$ROOT/sys/class/fc_remote_ports";
+my $SCSI_HOST = "$ROOT/sys/class/scsi_host";
+my $BLOCK = "$ROOT/sys/block";
+
+my $HOOKSCRIPT = 'local:snippets/pve-npiv';
+my $DISK_OPTIONS = 'backup=0,shared=1';
+my $PATH_OPTIONS = 'backup=0,scsiblock=1,shared=1';
+my $LVM_PATTERN = '"r|^/dev/disk/by-npiv/|"';
+my $LVM_BEGIN = '# added by pve-npiv: the disks of virtual machines are not for this host';
+
+my $MAX_PORTS = 255;             # the number of the port has 8 bits in its name
+my $MAX_SCSI = 30;
+my $LOGIN_TIMEOUT = 15;
+my $LUN_TIMEOUT = 30;
+my $LOGOUT_TIMEOUT = 60;
+# The tests do not wait that long
+my $TIME_SCALE = $ENV{PVE_NPIV_TIME_SCALE} // 1;
+
+my $usage = <<"END";
+usage: pve-npiv COMMAND
+
+  ports                       show the Fibre Channel ports of this host
+  status                      show the VMs that have virtual ports
+  add VMID [--via PORT]...    give a VM one virtual port in each fabric this
+                              host is connected to, or one for each --via.
+                              PORT is a SCSI host (host5), the port name of an
+                              adapter, or the name of a fabric
+  login VMID                  create the virtual ports without starting the VM
+  logout VMID                 remove the virtual ports of a stopped VM
+  luns VMID                   show the LUNs of a VM
+  attach VMID [--reservations] [LUN]...
+                              add LUNs to the VM as SCSI disks, all if none is
+                              given. LUN is the number or the WWID.
+                              With --reservations, the guest can use persistent
+                              reservations, but only one path to the LUN
+  detach VMID LUN...          remove LUNs from the VM. LUN is the number, the
+                              WWID or the disk in the VM (scsi1)
+  rescan VMID                 look for new LUNs, new sizes and new paths
+  remove VMID                 remove the disks and the virtual ports from a VM
+
+As hookscript: pve-npiv VMID PHASE
+END
+
+# Small helpers
+
+sub info {
+    my ($msg) = @_;
+    print "$msg\n";
+    return;
+}
+
+sub complain {
+    my ($msg) = @_;
+    print STDERR "pve-npiv: $msg\n";
+    return;
+}
+
+sub read_file {
+    my ($path) = @_;
+
+    open(my $fh, '<', $path) or return;
+    local $/ = undef;
+    my $data = <$fh>;
+    close($fh);
+    return $data;
+}
+
+sub write_file {
+    my ($path, $data) = @_;
+
+    # The cluster file system replaces files atomically with a rename
+    open(my $fh, '>', "$path.tmp.$$") or die "cannot write $path: $!\n";
+    print $fh $data;
+    if (!close($fh)) {
+        my $err = $!;
+        unlink "$path.tmp.$$";
+        die "cannot write $path: $err\n";
+    }
+    rename("$path.tmp.$$", $path) or die "cannot write $path: $!\n";
+    return;
+}
+
+# Read an attribute in sysfs
+sub attr {
+    my ($path) = @_;
+
+    my $val = read_file($path) // '';
+    $val =~ s/\s+$//;
+    return $val;
+}
+
+# One write is one request.  Some drivers report errors as a short write.
+sub set_attr {
+    my ($path, $val) = @_;
+
+    open(my $fh, '>', $path) or return 0;
+    my $ret = syswrite($fh, $val);
+    my $err = $!;
+    close($fh);
+    $! = $err; ## no critic (RequireLocalizedPunctuationVars)
+    return defined($ret) && $ret == length($val);
+}
+
+sub names {
+    my ($glob) = @_;
+
+    my @names = map { s!.*/!!r } glob($glob);
+    @names = sort { ($a =~ /(\d+)/)[0] <=> ($b =~ /(\d+)/)[0] || $a cmp $b } grep { /\d/ } @names;
+    return @names;
+}
+
+# World wide names are 16 digits inside of this program
+sub parse_wwn {
+    my ($str) = @_;
+
+    my $wwn = lc($str // '');
+    $wwn =~ s/^0x//;
+    $wwn =~ s/://g;
+    return $wwn =~ /^[0-9a-f]{16}$/ ? $wwn : undef;
+}
+
+sub show_wwn {
+    my ($wwn) = @_;
+    return join(':', $wwn =~ /../g);
+}
+
+sub show_size {
+    my ($bytes) = @_;
+
+    my @units = qw(B KiB MiB GiB TiB PiB);
+    while ($bytes >= 1024 && @units > 1) {
+        $bytes /= 1024;
+        shift @units;
+    }
+    return sprintf($bytes == int($bytes) ? '%d %s' : '%.1f %s', $bytes, $units[0]);
+}
+
+sub show_table {
+    my ($indent, @rows) = @_;
+
+    my @width;
+    for my $row (@rows) {
+        for my $i (0 .. $#$row) {
+            my $len = length($row->[$i]);
+            $width[$i] = $len if $len > ($width[$i] // 0);
+        }
+    }
+    for my $row (@rows) {
+        my $line = join('  ', map { sprintf("%-$width[$_]s", $row->[$_]) } 0 .. $#$row);
+        $line =~ s/\s+$//;
+        info(' ' x $indent . $line);
+    }
+    return;
+}
+
+sub wait_until {
+    my ($timeout, $code) = @_;
+
+    my $end = time() + $timeout * $TIME_SCALE;
+    while (!$code->()) {
+        return 0 if time() > $end;
+        sleep(0.1);
+    }
+    return 1;
+}
+
+sub nodename {
+    my $name = attr("$ROOT/proc/sys/kernel/hostname");
+    $name =~ s/\..*//;
+    return $name;
+}
+
+sub with_lock {
+    my ($vmid, $code) = @_;
+
+    make_path($RUN_DIR);
+    open(my $fh, '>', "$RUN_DIR/$vmid.lock") or die "cannot open $RUN_DIR/$vmid.lock: $!\n";
+    flock($fh, LOCK_EX) or die "cannot lock $RUN_DIR/$vmid.lock: $!\n";
+    my $ret = $code->();
+    close($fh);
+    return $ret;
+}
+
+# Configuration of the virtual ports.  It is in the cluster file system, so
+# that all nodes have it.
+
+sub load_conf {
+    my ($vmid) = @_;
+
+    my $file = "$CONF_DIR/$vmid.conf";
+    my $data = read_file($file);
+    if (!defined($data)) {
+        die "cannot read $file: $!\n" if $! != ENOENT;
+        return;
+    }
+    my $conf = { vmid => $vmid, ports => [] };
+    my %seen;
+    for my $line (split(/\n/, $data)) {
+        next if $line =~ /^\s*(#|$)/;
+        if ($line =~ /^wwnn:\s*(\S+)\s*$/ && parse_wwn($1)) {
+            $conf->{wwnn} = parse_wwn($1);
+        } elsif ($line =~ /^port(\d+):\s*(\S+)\s+(\S.*?)\s*$/ && parse_wwn($2)) {
+            my ($id, $wwpn, $list) = ($1, parse_wwn($2), $3);
+            my @via = map { parse_wwn($_) // die "$file: '$_' is not a world wide name\n" } split(' ', $list);
+            die "$file: port name " . show_wwn($wwpn) . " is used twice\n" if $seen{$wwpn}++;
+            push @{ $conf->{ports} }, { id => "port$id", wwpn => $wwpn, via => \@via };
+        } elsif ($line =~ /^node:\s*(\S+)\s*$/) {
+            $conf->{node} = $1;
+        } else {
+            die "$file: cannot parse '$line'\n";
+        }
+    }
+    die "$file: no 'wwnn'\n" if !$conf->{wwnn};
+    return $conf;
+}
+
+sub need_conf {
+    my ($vmid) = @_;
+    return load_conf($vmid) // die "VM $vmid has no virtual ports, see 'pve-npiv add'\n";
+}
+
+sub save_conf {
+    my ($conf) = @_;
+
+    my $data = "# Virtual Fibre Channel ports of VM $conf->{vmid}, see pve-npiv.\n"
+        . "# portN: port name of the VM, then the host ports or fabrics to use\n"
+        . 'wwnn: ' . show_wwn($conf->{wwnn}) . "\n";
+    for my $port (@{ $conf->{ports} }) {
+        $data .= "$port->{id}: " . join(' ', map { show_wwn($_) } $port->{wwpn}, @{ $port->{via} }) . "\n";
+    }
+    $data .= "node: $conf->{node}\n" if $conf->{node};
+    make_path($CONF_DIR);
+    write_file("$CONF_DIR/$conf->{vmid}.conf", $data);
+    return;
+}
+
+sub configured_vms {
+    return map { /^(\d+)\.conf$/ ? $1 : () } names("$CONF_DIR/*.conf");
+}
+
+# Two VMs with the same names would write to the same disks
+sub check_unique {
+    my ($conf) = @_;
+
+    my %mine = map { $_ => 1 } $conf->{wwnn}, map { $_->{wwpn} } @{ $conf->{ports} };
+    for my $vmid (configured_vms()) {
+        next if $vmid == $conf->{vmid};
+        my $other = eval { load_conf($vmid) };
+        warn $@ if $@;
+        next if !$other;
+        for my $wwn ($other->{wwnn}, map { $_->{wwpn} } @{ $other->{ports} }) {
+            die 'the name ' . show_wwn($wwn) . " belongs to VM $vmid, too. Delete the file of the copy in"
+                . " $CONF_DIR and use 'pve-npiv add' for it\n" if $mine{$wwn};
+        }
+    }
+    return;
+}
+
+# Configuration of the VM
+
+sub vm_node {
+    my ($vmid) = @_;
+
+    for my $path (glob("$NODES_DIR/*/qemu-server/$vmid.conf")) {
+        return $1 if $path =~ m!/nodes/([^/]+)/qemu-server/!;
+    }
+    return;
+}
+
+# The name of a disk is NODENAME-WWID for a multipath device, and
+# path/PORTNAME-STORAGEPORT-lun-N for a single path.
+sub load_vm {
+    my ($vmid) = @_;
+
+    my $data = read_file("$VM_DIR/$vmid.conf");
+    if (!defined($data)) {
+        my $node = vm_node($vmid);
+        die "VM $vmid is on node $node, run this command there\n" if $node;
+        die "there is no VM $vmid\n";
+    }
+    my $vm = { disks => {}, used => {} };
+    my $section = '';
+    for my $line (split(/\n/, $data)) {
+        $section = $1 if $line =~ /^\[(.*)\]\s*$/;
+        next if $section !~ /^(PENDING|)$/i || $line !~ /^(\w+):\s*(.*?)\s*$/;
+        my ($key, $val) = ($1, $2);
+        $vm->{used}->{$key} = 1;
+        if ($key =~ /^(scsi|virtio|sata|ide)\d+$/) {
+            $vm->{disks}->{$key} = { name => $1, owner => $2 }
+                if $val =~ m!^(?:file=)?/dev/disk/by-npiv/((?:path/)?([0-9a-f]{16})-[\w.-]+)(?:,|$)!;
+        } elsif (!$section) {
+            $vm->{$key} = $val;
+        }
+    }
+    return $vm;
+}
+
+sub vm_running {
+    my ($vmid) = @_;
+
+    my $pid = attr("$ROOT/run/qemu-server/$vmid.pid");
+    return $pid =~ /^\d+$/ && index(read_file("$ROOT/proc/$pid/cmdline") // '', "\0-id\0" . "$vmid\0") >= 0;
+}
+
+# Does one of the disks belong to another VM?  This happens if a backup is
+# restored as a new VM.
+sub check_foreign {
+    my ($vmid, $vm, $conf) = @_;
+
+    my %mine = $conf ? map { $_ => 1 } $conf->{wwnn}, map { $_->{wwpn} } @{ $conf->{ports} } : ();
+    my @foreign = grep { !$mine{ $vm->{disks}->{$_}->{owner} } } sort keys %{ $vm->{disks} };
+    return if !@foreign;
+    die "VM $vmid has the disk(s) @foreign, but not the Fibre Channel port "
+        . show_wwn($vm->{disks}->{ $foreign[0] }->{owner}) . ' that they belong to. If it is a copy of another'
+        . " VM, delete these disks from it (qm set $vmid --delete " . join(',', @foreign) . ')'
+        . " and give it ports of its own with 'pve-npiv add'\n";
+}
+
+sub qm {
+    my (@args) = @_;
+
+    system('qm', @args) == 0 or die "'qm $args[0]' failed\n";
+    return;
+}
+
+# Ports in sysfs
+
+sub physical_ports {
+    my @ports;
+
+    for my $host (names("$FC_HOST/host*")) {
+        my $dir = "$FC_HOST/$host";
+        next if !-e "$dir/vport_create";
+        my $fabric = parse_wwn(attr("$dir/fabric_name")) // '';
+        $fabric = '' if $fabric =~ /^(0+|f+)$/;
+        push @ports, {
+            host => $host,
+            wwpn => parse_wwn(attr("$dir/port_name")) // '',
+            state => attr("$dir/port_state"),
+            speed => attr("$dir/speed"),
+            fabric => $fabric,
+            used => attr("$dir/npiv_vports_inuse") || 0,
+            max => attr("$dir/max_npiv_vports") || 0,
+            driver => attr("$SCSI_HOST/$host/proc_name"),
+        };
+    }
+    return @ports;
+}
+
+sub find_vport {
+    my ($wwpn) = @_;
+
+    for my $name (names("$FC_VPORT/vport-*")) {
+        next if (parse_wwn(attr("$FC_VPORT/$name/port_name")) // '') ne $wwpn;
+        my ($parent) = $name =~ /^vport-(\d+):/;
+        my ($host) = names("$FC_VPORT/$name/device/host*");
+        return { name => $name, parent => "host$parent", host => $host };
+    }
+    return;
+}
+
+sub vport_state {
+    my ($vport) = @_;
+    return attr("$FC_VPORT/$vport->{name}/vport_state");
+}
+
+sub delete_vport {
+    my ($vport) = @_;
+
+    my $dir = "$FC_VPORT/$vport->{name}";
+    my @wwn = map { parse_wwn(attr("$dir/$_")) } qw(port_name node_name);
+    return if grep { !$_ } @wwn;
+    for my $path (port_paths($vport)) {
+        die "/dev/$path->{disk} is in use on this host\n" if in_use($path);
+    }
+    # The driver may refuse this while the port is logging in
+    my $done = wait_until($LOGOUT_TIMEOUT, sub {
+        return 1 if !-e $dir;
+        set_attr("$FC_HOST/$vport->{parent}/vport_delete", "$wwn[0]:$wwn[1]");
+        return wait_until(5, sub { !-e $dir });
+    });
+    die "cannot remove the virtual port $vport->{name}, see the kernel log\n" if !$done;
+    return;
+}
+
+my %login_errors = (
+    'No Fabric Support' => 'the switch does not support NPIV or it is disabled for this port',
+    'No Fabric Resources' => 'the switch does not accept more logins on this port',
+    'Fabric Rejected WWN' => 'the switch has rejected the port name',
+);
+
+# Create the virtual port for a port of a VM and wait until it is logged in
+sub login_port {
+    my ($conf, $port) = @_;
+
+    my $wwpn = show_wwn($port->{wwpn});
+    my @ports = physical_ports();
+    die "a port of this host has the port name $wwpn\n" if grep { $_->{wwpn} eq $port->{wwpn} } @ports;
+
+    my %via = map { $_ => 1 } @{ $port->{via} };
+    my @fit = sort { $a->{used} <=> $b->{used} } grep { $via{ $_->{wwpn} } || $via{ $_->{fabric} } } @ports;
+    die "$port->{id}: no Fibre Channel port of this host is in the list: "
+        . join(' ', map { show_wwn($_) } @{ $port->{via} }) . "\n" if !@fit;
+    my @online = grep { $_->{state} eq 'Online' } @fit;
+
+    my $err;
+    for my $phys (@online ? @online : @fit) {
+        my $file = "$FC_HOST/$phys->{host}/vport_create";
+        my $reason = set_attr($file, "$port->{wwpn}:$conf->{wwnn}") ? 'see the kernel log' : "$!";
+        my $vport;
+        if (!wait_until(5, sub { $vport = find_vport($port->{wwpn}) })) {
+            $err = "$port->{id}: $phys->{host} is $phys->{state} and did not create a virtual port"
+                . " ($phys->{used} of $phys->{max} are in use): $reason\n";
+            next;
+        }
+        set_attr("$FC_VPORT/$vport->{name}/symbolic_name",
+            substr("VM $conf->{vmid} $port->{id} on " . nodename(), 0, 63));
+        if (!@online) {
+            complain("$port->{id}: $phys->{host} is $phys->{state}, the port logs in when the link is back");
+            return;
+        }
+        my $state = '';
+        wait_until($LOGIN_TIMEOUT, sub {
+            $state = vport_state($vport);
+            return $state eq 'Active' || $login_errors{$state};
+        });
+        return if $state eq 'Active';
+        $err = "$port->{id}: $phys->{host} cannot log in $wwpn: "
+            . ($login_errors{$state} // "the state is '$state' after $LOGIN_TIMEOUT seconds") . "\n";
+        delete_vport($vport);
+    }
+    die $err;
+}
+
+# Disks
+
+# Is there a disk with this name in /dev?
+sub have_disk {
+    my ($name) = @_;
+    return -b "$LINK_DIR/$name" || ($ROOT && -e "$LINK_DIR/$name");
+}
+
+# Has someone mounted the disk on the host, or does a volume use it?
+sub in_use {
+    my ($path) = @_;
+
+    return 0 if !$path->{disk};
+    my $busy = !sysopen(my $fh, "$ROOT/dev/$path->{disk}", O_RDONLY | O_EXCL | O_NONBLOCK) && $! == EBUSY;
+    close($fh) if $fh;
+    return $busy;
+}
+
+# The disks that a virtual port sees
+sub port_paths {
+    my ($vport) = @_;
+
+    my @paths;
+    (my $num = $vport->{host} // '') =~ s/^host//;
+    return if $num eq '';
+    my $wwpn = parse_wwn(attr("$FC_HOST/$vport->{host}/port_name")) // '';
+    for my $rport (names("$FC_RPORT/rport-$num:*")) {
+        my $storage = parse_wwn(attr("$FC_RPORT/$rport/port_name")) // next;
+        for my $dev (glob("$FC_RPORT/$rport/device/target*/[0-9]*:*:*:*")) {
+            next if attr("$dev/type") ne '0';
+            my ($lun) = $dev =~ /:(\d+)$/;
+            my ($disk) = map { s!.*/!!r } glob("$dev/block/*");
+            # The same as in udev/pve-npiv-id
+            my $name = "$wwpn-$storage-lun-$lun";
+            (my $wwid = attr("$dev/wwid")) =~ s/[^A-Za-z0-9._-]+/_/g;
+            push @paths, {
+                name => "path/$name",
+                wwid => $wwid ne '' ? $wwid : $name,
+                lun => $lun,
+                dir => $dev,
+                disk => $disk,
+                size => $disk ? (attr("$dev/block/$disk/size") || 0) * 512 : 0,
+                model => join(' ', attr("$dev/vendor"), attr("$dev/model")),
+                state => attr("$dev/state"),
+            };
+        }
+    }
+    return @paths;
+}
+
+# The LUNs of a VM, each with all its paths
+sub all_luns {
+    my ($conf) = @_;
+
+    my %luns;
+    for my $port (@{ $conf->{ports} }) {
+        for my $path (port_paths(find_vport($port->{wwpn}) // {})) {
+            my $lun = $luns{ $path->{wwid} } //= { %$path, name => "$conf->{wwnn}-$path->{wwid}", paths => [] };
+            push @{ $lun->{paths} }, $path;
+        }
+    }
+    my @luns = sort { $a->{lun} <=> $b->{lun} || $a->{wwid} cmp $b->{wwid} } values %luns;
+    return @luns;
+}
+
+# The disk in the VM, if the LUN is attached
+sub slot_of {
+    my ($vm, $lun) = @_;
+
+    my %names = map { $_->{name} => 1 } $lun, @{ $lun->{paths} };
+    my ($slot) = grep { $names{ $vm->{disks}->{$_}->{name} } } sort keys %{ $vm->{disks} };
+    return $slot;
+}
+
+# Run a command of multipathd and return its answer
+sub multipathd {
+    my (@args) = @_;
+
+    open(my $fh, '-|', 'multipathd', @args) or die "cannot run multipathd: $!\n";
+    my $out = join('', <$fh>);
+    close($fh);
+    $out =~ s/\s+$//;
+    return $out;
+}
+
+# The multipath devices of a VM on this host: name of the disk => name of the
+# device, which is something else with "user_friendly_names" in multipath.conf
+sub vm_maps {
+    my ($conf) = @_;
+
+    return map { attr("$_/dm/uuid") =~ /^mpath-npiv-($conf->{wwnn}-.*)/ ? ($1 => attr("$_/dm/name")) : () }
+        glob("$BLOCK/dm-*");
+}
+
+sub remove_map {
+    my ($conf, $name) = @_;
+
+    my $map = {vm_maps($conf)}->{$name} // return;
+    # Requests that wait for a path would block this
+    multipathd('disablequeueing', 'map', $map);
+    my $done = wait_until(10, sub {
+        multipathd('remove', 'map', $map);
+        return !{vm_maps($conf)}->{$name};
+    });
+    return if $done;
+    multipathd('restorequeueing', 'map', $map);
+    die "the disk $name is still in use on this host\n";
+}
+
+# multipathd remembers the WWIDs that it shall make multipath devices of
+sub forget_map {
+    my ($name) = @_;
+
+    system("multipath -w 'npiv-$name' >/dev/null 2>&1") if $name !~ m!^path/!;
+    return;
+}
+
+# Wait until these disks are there.  Returns an error message if not.
+sub wait_disks {
+    my ($conf, @names) = @_;
+
+    my (@missing, %answer);
+    wait_until($LUN_TIMEOUT, sub {
+        @missing = grep { !have_disk($_) } @names;
+        return 1 if !@missing;
+        my %there = map { $_->{name} => 1 } all_luns($conf);
+        $answer{$_} = multipathd('add', 'map', "npiv-$_") for grep { $there{$_} } @missing;
+        return !grep { find_vport($_->{wwpn}) } @{ $conf->{ports} };
+    });
+    return if !@missing;
+    return "these LUNs are missing:\n" . join('', map {
+        '  ' . s/^[0-9a-f]{16}-//r . ($answer{$_} ? ": multipathd has no multipath device, it says '$answer{$_}'" : '')
+            . "\n"
+    } @missing) . "Check the zoning and the LUN mapping, and 'pve-npiv luns $conf->{vmid}'\n";
+}
+
+# Wait until no more LUNs appear
+sub settle {
+    my ($conf) = @_;
+
+    my ($count, $since) = (-1, time());
+    wait_until(10, sub {
+        my $now = grep { have_disk($_->{name}) } map { @{ $_->{paths} } } all_luns($conf);
+        ($count, $since) = ($now, time()) if $now != $count;
+        return time() - $since > ($count ? 1 : 5) * $TIME_SCALE;
+    });
+    return;
+}
+
+# Login and logout of a VM.  The caller has the lock.
+
+# Remember where the ports are logged in, and make sure that it is nowhere
+# else.  Proxmox VE starts a VM only on the node that has its configuration.
+# Still, a port may have been left behind on another node by a start that
+# failed before the VM was moved.
+sub claim {
+    my ($conf) = @_;
+
+    my $here = nodename();
+    my $there = $conf->{node};
+    return if $there && $there eq $here;
+
+    if ($there) {
+        require JSON::PP;
+        my $members = eval { JSON::PP::decode_json(read_file("$ROOT/etc/pve/.members") // '{}') } // {};
+        my $node = $members->{nodelist}->{$there};
+        if ($node && $node->{online}) {
+            info("The ports are still logged in on node $there, logging them out there");
+            my @ssh = ('ssh', '-e', 'none', '-o', 'BatchMode=yes', '-o', "HostKeyAlias=$there");
+            my $known = "$NODES_DIR/$there/ssh_known_hosts";
+            push @ssh, '-o', "UserKnownHostsFile=$known", '-o', 'GlobalKnownHostsFile=none' if -e $known;
+            system(@ssh, "root\@$node->{ip}", 'pve-npiv', 'logout', $conf->{vmid}) == 0
+                or die "the ports may still be logged in on node $there, run"
+                . " 'pve-npiv logout $conf->{vmid}' there\n";
+        } else {
+            complain("the ports were logged in on node $there, which is offline");
+        }
+    }
+    $conf->{node} = $here;
+    save_conf($conf);
+    return;
+}
+
+sub login {
+    my ($conf) = @_;
+
+    check_unique($conf);
+    lvm_filter(1);
+    claim($conf);
+    my @errors;
+    for my $port (@{ $conf->{ports} }) {
+        next if find_vport($port->{wwpn});
+        eval { login_port($conf, $port) };
+        push @errors, $@ if $@;
+    }
+    return @errors;
+}
+
+sub logout {
+    my ($conf) = @_;
+
+    # Otherwise these could be the ports of another VM that is running
+    check_unique($conf);
+    my %maps = vm_maps($conf);
+    remove_map($conf, $_) for sort keys %maps;
+    for my $port (@{ $conf->{ports} }) {
+        my $vport = find_vport($port->{wwpn}) // next;
+        delete_vport($vport);
+    }
+    if (($conf->{node} // '') eq nodename()) {
+        delete $conf->{node};
+        save_conf($conf);
+    }
+    return;
+}
+
+# Get the current state of the storage.  A port without LUNs logs in again: a
+# storage system that has refused it, because it did not know the name yet, is
+# not asked a second time otherwise.
+sub refresh {
+    my ($conf, $vm) = @_;
+
+    if (!vm_running($conf->{vmid})) {
+        logout($conf);
+    } else {
+        my %attached = map { $_->{name} => 1 } values %{ $vm->{disks} };
+        for my $port (@{ $conf->{ports} }) {
+            my $vport = find_vport($port->{wwpn}) // next;
+            my @paths = port_paths($vport);
+            if (!@paths) {
+                delete_vport($vport);
+                next;
+            }
+            for my $path (@paths) {
+                # A LUN that is not in use comes back if the storage still has it
+                my $keep = $attached{ $path->{name} } || $attached{"$conf->{wwnn}-$path->{wwid}"} || in_use($path);
+                set_attr("$path->{dir}/" . ($keep ? 'rescan' : 'delete'), '1');
+            }
+            set_attr("$SCSI_HOST/$vport->{host}/scan", '- - -');
+        }
+    }
+    my @errors = login($conf);
+    settle($conf);
+    return @errors;
+}
+
+# LVM reads the disks itself and does not care about udev properties, so it
+# needs a filter.  Otherwise the host would see the volume groups of the VMs,
+# and could mix them up with its own if the names are the same.
+sub lvm_filter {
+    my ($on) = @_;
+
+    my $data = read_file($LVM_CONF) // return;
+    my $new = $data;
+    if ($on) {
+        return if $data =~ /^\s*global_filter\s*=[^#]*?\Q$LVM_PATTERN\E/m;
+        # The last one counts
+        if ($new !~ s/\A(.*^[ \t]*global_filter[ \t]*=[ \t]*\[)/$1 $LVM_PATTERN, /ms) {
+            $new =~ s/\n*\z/\n/;
+            $new .= "$LVM_BEGIN\ndevices {\n\tglobal_filter=[ $LVM_PATTERN ]\n}\n";
+        }
+        info("Adding the disks of virtual machines to global_filter in $LVM_CONF");
+        complain("global_filter in $LVM_CONF accepts devices with an 'a' pattern. Check that it does"
+            . ' not accept all /dev/sd*, or this host sees the volume groups of the VMs')
+            if $new =~ /^\s*global_filter\s*=[^#\n]*"a/m;
+    } else {
+        $new =~ s/^\Q$LVM_BEGIN\E\ndevices \{\n\tglobal_filter=\[ \Q$LVM_PATTERN\E \]\n\}\n//m;
+        $new =~ s/ \Q$LVM_PATTERN\E, //g;
+        return if $new eq $data;
+    }
+    my $mode = (stat($LVM_CONF))[2] & oct(7777);
+    write_file($LVM_CONF, $new);
+    chmod($mode, $LVM_CONF);
+    return;
+}
+
+# Hookscript
+
+sub hook_pre_start {
+    my ($vmid) = @_;
+
+    my $conf = load_conf($vmid);
+    if ($ENV{PVE_MIGRATED_FROM}) {
+        return if !$conf;
+        my $text = 'live migration is not possible with virtual Fibre Channel ports: a port name can only be'
+            . ' logged in on one node. Shut the VM down and migrate it then';
+        # This is the only output that Proxmox VE copies to the log of the migration
+        info("QEMU: $text");
+        die "$text\n";
+    }
+    my $vm = load_vm($vmid);
+    check_foreign($vmid, $vm, $conf);
+    if (!$conf) {
+        info("VM $vmid has no virtual ports");
+        return;
+    }
+    die "VM $vmid is running\n" if vm_running($vmid);
+
+    # Start from scratch: a port that is still there may have lost its paths
+    logout($conf);
+    print STDERR "pve-npiv: $_" for login($conf);
+
+    if (my $err = wait_disks($conf, map { $_->{name} } values %{ $vm->{disks} })) {
+        logout($conf);
+        die $err;
+    }
+    return;
+}
+
+sub hook {
+    my ($vmid, $phase) = @_;
+
+    if ($phase eq 'pre-start') {
+        with_lock($vmid, sub { hook_pre_start($vmid) });
+    } elsif ($phase eq 'post-stop') {
+        with_lock($vmid, sub {
+            my $conf = load_conf($vmid);
+            logout($conf) if $conf && !vm_running($vmid);
+        });
+    }
+    return;
+}
+
+# Commands
+
+sub cmd_ports {
+    my @ports = physical_ports();
+
+    die "no Fibre Channel port with NPIV support was found\n" if !@ports;
+    show_table(0, ['PORT', 'PORT NAME', 'STATE', 'SPEED', 'FABRIC', 'DRIVER', 'VIRTUAL PORTS'], map { [
+        $_->{host}, show_wwn($_->{wwpn}), $_->{state}, $_->{speed},
+        $_->{fabric} ? show_wwn($_->{fabric}) : '-', $_->{driver}, "$_->{used} of $_->{max}",
+    ] } @ports);
+    return;
+}
+
+sub cmd_status {
+    my @rows = (['VMID', 'NODE', 'PORT', 'PORT NAME', 'STATE']);
+    my $here = nodename();
+
+    for my $vmid (configured_vms()) {
+        my $conf = eval { load_conf($vmid) };
+        warn $@ if $@;
+        next if !$conf;
+        my $node = vm_node($vmid);
+        for my $port (@{ $conf->{ports} }) {
+            my $vport = find_vport($port->{wwpn});
+            my $state = !$node ? 'VM does not exist'
+                : $vport ? vport_state($vport) . " on $vport->{parent}, VM " . (vm_running($vmid) ? 'running' : 'stopped')
+                : $conf->{node} && $conf->{node} ne $here ? "logged in on $conf->{node}"
+                : 'logged out';
+            push @rows, [$vmid, $node // '-', $port->{id}, show_wwn($port->{wwpn}), $state];
+        }
+    }
+    show_table(0, @rows);
+    return;
+}
+
+sub cmd_add {
+    my ($vmid, @args) = @_;
+
+    my @via;
+    while (@args) {
+        my $arg = shift @args;
+        die $usage if $arg ne '--via' || !@args;
+        push @via, shift @args;
+    }
+    my $vm = load_vm($vmid);
+    die "VM $vmid already has virtual ports, see $CONF_DIR/$vmid.conf\n" if -e "$CONF_DIR/$vmid.conf";
+    check_foreign($vmid, $vm, undef);
+
+    my @ports = physical_ports();
+    my %host = map { $_->{host} => $_ } @ports;
+    if (@via) {
+        for my $name (@via) {
+            die "$name is not a Fibre Channel port with NPIV support\n" if $name =~ /^host/ && !$host{$name};
+            $name = $host{$name} ? $host{$name}->{wwpn} : parse_wwn($name) // die "'$name' is not a port\n";
+        }
+    } else {
+        my %fabric = map { $_->{fabric} => 1 } grep { $_->{state} eq 'Online' && $_->{fabric} } @ports;
+        @via = sort keys %fabric;
+        die "no Fibre Channel port of this host is connected to a fabric, see 'pve-npiv ports'\n" if !@via;
+    }
+    die "a VM can have $MAX_PORTS ports\n" if @via > $MAX_PORTS;
+
+    # IEEE extended names (NAA 2) with a random locally administered address
+    open(my $fh, '<', '/dev/urandom') or die "cannot open /dev/urandom: $!\n";
+    read($fh, my $random, 5) == 5 or die "cannot read /dev/urandom\n";
+    close($fh);
+    my $address = '02' . unpack('H*', $random);
+    my $conf = { vmid => $vmid, wwnn => "2000$address", ports => [] };
+    for my $i (0 .. $#via) {
+        push @{ $conf->{ports} }, { id => "port$i", wwpn => sprintf('20%02x', $i + 1) . $address, via => [$via[$i]] };
+    }
+    check_unique($conf);
+    save_conf($conf);
+
+    my $manual;
+    if (!$vm->{hookscript}) {
+        eval { qm('set', $vmid, '--hookscript', $HOOKSCRIPT) };
+        if (my $err = $@) {
+            unlink "$CONF_DIR/$vmid.conf";
+            die $err;
+        }
+    } elsif ($vm->{hookscript} ne $HOOKSCRIPT) {
+        $manual = $vm->{hookscript};
+    }
+
+    info("VM $vmid has these ports now:");
+    info('');
+    show_table(2, ['PORT', 'PORT NAME (WWPN)', 'NODE NAME (WWNN)', 'VIA'], map { [
+        $_->{id}, show_wwn($_->{wwpn}), show_wwn($conf->{wwnn}), show_wwn($_->{via}->[0]),
+    ] } @{ $conf->{ports} });
+    info('');
+    info('Zone them with the storage and map LUNs to them. If the storage wants to see the');
+    info("ports first, run 'pve-npiv login $vmid'. Then add the LUNs: 'pve-npiv attach $vmid'.");
+    if ($manual) {
+        info('');
+        info("The VM has a hookscript already ($manual). Add this line to it:");
+        info('');
+        info('  pve-npiv "$1" "$2" || exit 1');
+    }
+    return;
+}
+
+sub show_luns {
+    my ($conf, $vm) = @_;
+
+    show_table(0, map {
+        my $vport = find_vport($_->{wwpn});
+        ["$_->{id}:", show_wwn($_->{wwpn}), $vport ? vport_state($vport) . " on $vport->{parent}" : 'logged out']
+    } @{ $conf->{ports} });
+
+    my @rows;
+    my %gone = %{ $vm->{disks} };
+    for my $lun (all_luns($conf)) {
+        my $slot = slot_of($vm, $lun);
+        my $single = $slot && $gone{$slot}->{name} =~ m!^path/!;
+        my $ready = grep { $_->{state} eq 'running' } @{ $lun->{paths} };
+        delete $gone{$slot} if $slot;
+        push @rows, [$lun->{lun}, show_size($lun->{size}), $lun->{wwid}, $lun->{model},
+            $ready . ' of ' . @{ $lun->{paths} }, ($slot // '-') . ($single ? ' (one path)' : '')];
+    }
+    push @rows, ['-', '-', $gone{$_}->{name} =~ s/^[0-9a-f]{16}-//r, '-', 'missing', $_] for sort keys %gone;
+    info('');
+    if (@rows) {
+        show_table(0, ['LUN', 'SIZE', 'WWID', 'MODEL', 'PATHS', 'DISK'], @rows);
+    } else {
+        info('No LUNs');
+    }
+    return;
+}
+
+sub cmd_luns {
+    my ($vmid) = @_;
+
+    show_luns(need_conf($vmid), load_vm($vmid));
+    return;
+}
+
+sub cmd_login {
+    my ($vmid) = @_;
+
+    my $vm = load_vm($vmid);
+    with_lock($vmid, sub {
+        my $conf = need_conf($vmid);
+        my @errors = login($conf);
+        settle($conf);
+        show_luns($conf, $vm);
+        die join('', @errors) if @errors;
+    });
+    return;
+}
+
+sub cmd_logout {
+    my ($vmid) = @_;
+
+    with_lock($vmid, sub {
+        die "VM $vmid is running\n" if vm_running($vmid);
+        logout(need_conf($vmid));
+    });
+    return;
+}
+
+# Find LUNs by number, WWID or the disk in the VM
+sub select_luns {
+    my ($luns, @args) = @_;
+
+    my %chosen;
+    for my $arg (@args) {
+        my @found = grep { ($_->{slot} // '') eq $arg || $_->{wwid} eq $arg || $_->{lun} eq $arg } @$luns;
+        die "there is no LUN $arg, see 'pve-npiv luns'\n" if !@found;
+        die "$arg is the number of several LUNs, use the WWID: " . join(' ', map { $_->{wwid} } @found) . "\n"
+            if @found > 1;
+        $chosen{ $found[0]->{wwid} } = 1;
+    }
+    return grep { $chosen{ $_->{wwid} } } @$luns;
+}
+
+sub cmd_attach {
+    my ($vmid, @args) = @_;
+
+    my @numbers = grep { $_ ne '--reservations' } @args;
+    my $single = @numbers < @args;
+    die $usage if grep { /^--/ } @numbers;
+
+    my $vm = load_vm($vmid);
+    with_lock($vmid, sub {
+        my $conf = need_conf($vmid);
+        check_foreign($vmid, $vm, $conf);
+        print STDERR "pve-npiv: $_" for refresh($conf, $vm);
+
+        my @luns = all_luns($conf);
+        die "the storage does not show any LUN to VM $vmid. Check the zoning and the LUN mapping\n" if !@luns;
+        @luns = select_luns(\@luns, @numbers) if @numbers;
+        @luns = grep { !slot_of($vm, $_) } @luns;
+        if (!@luns) {
+            info('These LUNs are attached already');
+            return;
+        }
+        my @free = grep { !$vm->{used}->{"scsi$_"} } 0 .. $MAX_SCSI;
+        die 'the VM has only ' . scalar(@free) . ' free SCSI disks, but there are ' . scalar(@luns)
+            . " LUNs. Name the ones that you want to attach\n" if @luns > @free;
+
+        # A reservation belongs to one path, so the guest gets exactly that one
+        my @names = map { $single ? $_->{paths}->[0]->{name} : $_->{name} } @luns;
+        my $err = wait_disks($conf, @names);
+        die $err if $err;
+        my $options = $single ? $PATH_OPTIONS : $DISK_OPTIONS;
+        qm('set', $vmid, map { ('--scsi' . shift(@free), "/dev/disk/by-npiv/$_,$options") } @names);
+        complain("the VM uses the SCSI controller '" . ($vm->{scsihw} // 'lsi') . "'. virtio-scsi-single is the"
+            . ' better choice for these disks if the guest has a driver for it')
+            if ($vm->{scsihw} // 'lsi') !~ /^virtio/;
+    });
+    return;
+}
+
+sub cmd_detach {
+    my ($vmid, @args) = @_;
+
+    my $vm = load_vm($vmid);
+    with_lock($vmid, sub {
+        my $conf = need_conf($vmid);
+        # The storage may not show the LUN any more
+        my %number = map { (slot_of($vm, $_) // '') => $_->{lun} } all_luns($conf);
+        my @luns = map {
+            my $name = $vm->{disks}->{$_}->{name};
+            { slot => $_, name => $name, wwid => $name =~ s/^[0-9a-f]{16}-//r, lun => $number{$_} // '' }
+        } sort keys %{ $vm->{disks} };
+        my @chosen = select_luns(\@luns, @args);
+        qm('set', $vmid, '--delete', join(',', map { $_->{slot} } @chosen));
+        for my $lun (@chosen) {
+            forget_map($lun->{name});
+            next if eval { remove_map($conf, $lun->{name}); 1 };
+            complain("$lun->{slot} is still in use, it goes away when the VM stops");
+        }
+    });
+    return;
+}
+
+# Tell a running VM about the new size of its disks
+sub grow_disks {
+    my ($conf, $vm) = @_;
+
+    my @luns = grep { $_->{slot} = slot_of($vm, $_) } all_luns($conf);
+    my %maps = vm_maps($conf);
+    multipathd('resize', 'map', $_) for values %maps;
+    return if !@luns || !vm_running($conf->{vmid});
+
+    require PVE::QemuServer::Monitor;
+    my $blocks = PVE::QemuServer::Monitor::mon_cmd($conf->{vmid}, 'query-block');
+    for my $lun (@luns) {
+        my ($block) = grep { ($_->{qdev} // '') =~ m!(^|/)\Q$lun->{slot}\E(/|$)! } @$blocks;
+        my $node = $block->{inserted} // next;
+        my $size = $node->{image}->{'virtual-size'};
+        next if $size == $lun->{size};
+        PVE::QemuServer::Monitor::mon_cmd($conf->{vmid}, 'block_resize',
+            'node-name' => $node->{'node-name'}, size => int($lun->{size}));
+        info("$lun->{slot}: the size is " . show_size($lun->{size}) . ' now, it was ' . show_size($size));
+    }
+    return;
+}
+
+sub cmd_rescan {
+    my ($vmid) = @_;
+
+    my $vm = load_vm($vmid);
+    with_lock($vmid, sub {
+        my $conf = need_conf($vmid);
+        my @errors = refresh($conf, $vm);
+        grow_disks($conf, $vm);
+        show_luns($conf, $vm);
+        die join('', @errors) if @errors;
+    });
+    return;
+}
+
+sub cmd_remove {
+    my ($vmid) = @_;
+
+    with_lock($vmid, sub {
+        my $conf = need_conf($vmid);
+        my $vm = {};
+        if (vm_node($vmid)) {
+            $vm = load_vm($vmid);
+            die "VM $vmid is running\n" if vm_running($vmid);
+            my @delete = sort keys %{ $vm->{disks} };
+            push @delete, 'hookscript' if ($vm->{hookscript} // '') eq $HOOKSCRIPT;
+            qm('set', $vmid, '--delete', join(',', @delete)) if @delete;
+        }
+        logout($conf);
+        forget_map($_->{name}) for values %{ $vm->{disks} // {} };
+        unlink "$CONF_DIR/$vmid.conf" or die "cannot remove $CONF_DIR/$vmid.conf: $!\n";
+        # Only works for the last VM
+        rmdir $CONF_DIR;
+        info("VM $vmid had these ports. You can remove them from the zoning and from the storage:");
+        info('  ' . show_wwn($_->{wwpn})) for @{ $conf->{ports} };
+    });
+    return;
+}
+
+my %commands = (
+    ports => [\&cmd_ports, 0, 0],
+    status => [\&cmd_status, 0, 0],
+    add => [\&cmd_add, 1, 99],
+    login => [\&cmd_login, 1, 1],
+    logout => [\&cmd_logout, 1, 1],
+    luns => [\&cmd_luns, 1, 1],
+    attach => [\&cmd_attach, 1, 99],
+    detach => [\&cmd_detach, 2, 99],
+    rescan => [\&cmd_rescan, 1, 1],
+    remove => [\&cmd_remove, 1, 1],
+    # For the installation
+    'lvm-filter' => [sub { lvm_filter($_[0] eq 'on') }, 1, 1],
+);
+
+sub main {
+    my ($name, @args) = @_;
+
+    $| = 1; ## no critic (RequireLocalizedPunctuationVars)
+    $name //= '';
+    if ($name =~ /^(-h|--help|help)$/) {
+        print $usage;
+        return 0;
+    }
+    if ($name eq '--version') {
+        info($VERSION);
+        return 0;
+    }
+    my $cmd = $commands{$name};
+    if ($name =~ /^\d+$/ && @args == 1) {
+        $cmd = [sub { hook($name, @_) }, 1, 1];
+    } elsif (!$cmd || @args < $cmd->[1] || @args > $cmd->[2]
+        || ($cmd->[1] && $name ne 'lvm-filter' && $args[0] !~ /^[1-9]\d*$/)) {
+        print STDERR $usage;
+        return 2;
+    }
+    if (!eval { $cmd->[0]->(@args); 1 }) {
+        complain($@ =~ s/\n\z//r);
+        return 1;
+    }
+    return 0;
+}
+
+exit(main(@ARGV));

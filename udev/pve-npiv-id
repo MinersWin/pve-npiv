@@ -1,0 +1,41 @@
+#!/bin/sh
+# Print the names of a disk behind a virtual Fibre Channel port.
+#
+# usage: pve-npiv-id DEVPATH    two names for a path (sdX): the first one is
+#                               the same for all paths of a VM to this LUN, the
+#                               second one belongs to this path
+#        pve-npiv-id DM_UUID    the first name, for a multipath device
+#
+# The first name starts with the node name of the VM.  So two VMs that see the
+# same LUN get a multipath device each, and none uses the paths of the other.
+#
+# Copyright (c) 2026 Moritz Mantel
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -e
+
+case $1 in
+mpath-npiv-*)
+    echo "${1#mpath-npiv-}"
+    exit
+    ;;
+esac
+
+sys=${PVE_NPIV_ROOT:-}/sys
+host=${1##*/vport-*/host}
+host=${host%%/*}
+rport=${1##*/rport-}
+rport=${rport%%/*}
+lun=${1%/block/*}
+lun=${lun##*:}
+part=${1##*/block/}
+case $part in
+*/*) part=-part${part##*[!0-9]} ;;
+*) part= ;;
+esac
+
+read -r node < "$sys/class/fc_host/host$host/node_name"
+read -r port < "$sys/class/fc_host/host$host/port_name"
+read -r storage < "$sys/class/fc_remote_ports/rport-$rport/port_name"
+path=${port#0x}-${storage#0x}-lun-$lun
+wwid=$(tr -cs 'A-Za-z0-9._\n-' _ 2>/dev/null < "$sys${1%/block/*}/wwid") || wwid=
+echo "${node#0x}-${wwid:-$path}$part $path$part"

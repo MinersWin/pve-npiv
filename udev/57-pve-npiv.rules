@@ -1,0 +1,28 @@
+# Disks behind the virtual Fibre Channel ports of VMs: they get names in
+# /dev/disk/by-npiv, and the host leaves their contents alone.
+#
+# Copyright (c) 2026 Moritz Mantel
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+SUBSYSTEM!="block", GOTO="pve_npiv_end"
+ACTION=="remove", GOTO="pve_npiv_end"
+ENV{DM_UUID}=="mpath-npiv-*", GOTO="pve_npiv_map"
+DEVPATH!="*/vport-*/host*/rport-*", GOTO="pve_npiv_end"
+
+# A path to a LUN.  multipathd takes ID_SERIAL to find out which paths belong
+# together, and wants to see ID_WWN.
+PROGRAM="pve-npiv-id %p", ENV{ID_SERIAL}="npiv-%c{1}", ENV{ID_WWN}="%c{1}", SYMLINK:="disk/by-npiv/path/%c{2}"
+GOTO="pve_npiv_shield"
+
+LABEL="pve_npiv_map"
+PROGRAM="pve-npiv-id $env{DM_UUID}", SYMLINK:="mapper/$env{DM_NAME} disk/by-npiv/%c"
+
+# No search for partitions, file systems, RAID, LVM and ZFS, and no other links
+LABEL="pve_npiv_shield"
+ENV{DM_UDEV_DISABLE_DISK_RULES_FLAG}="1"
+ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
+ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"
+ENV{SYSTEMD_READY}="0"
+OPTIONS:="nowatch"
+
+LABEL="pve_npiv_end"
