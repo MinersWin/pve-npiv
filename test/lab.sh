@@ -42,6 +42,14 @@ check() {
     fi
 }
 not() { ! "$@"; }
+# without PATTERN COMMAND...: the command works, and its output has no such line
+without() {
+    local pattern=$1 text
+    shift
+    text=$("$@") || return
+    echo "$text"
+    ! grep -q -e "$pattern" <<< "$text"
+}
 result() {
     echo "1..$count"
     [ $failed -eq 0 ] || { echo "# $failed of $count tests failed"; exit 1; }
@@ -159,8 +167,8 @@ boot() {
     check "VM $B sees its LUNs and no others" is "$(disks $B)" "128 $size"
     check "both VMs use the same port of the host" is "$(cat /sys/class/fc_vports/*/symbolic_name)" "$(
         printf 'VM %s port%s on %s\n' $A 0 "$(hostname)" $B 0 "$(hostname)" $A 1 "$(hostname)" $B 1 "$(hostname)")"
-    check "the port of the host does not see the LUNs" not sh -c \
-        'readlink -f /sys/block/sd* | grep /rport- | grep -v /vport-'
+    check "the port of the host does not see the LUNs" without "/host[0-9]*/rport-" sh -c \
+        "readlink -f /sys/block/sd* | sed 's!/vport-.*!!'"
 }
 
 no_links() {
@@ -191,8 +199,7 @@ host() {
     lvcreate --config "$vg" -an -Zn -n lv -l 100%FREE labvg > /dev/null
     check "the volume group of the VM can be found without the filter" vgs --config "$vg" labvg
     check "the host does not see the volume group of the VM" not vgs labvg
-    pvs -a > $log
-    check "the host does not see its disk" not grep npiv $log
+    check "the host does not see its disk" without npiv pvs -a
 
     # RAID and ZFS, with signatures on LUNs that are not attached
     raid=$(host_disk 3) pool=$(host_disk 4)
@@ -210,7 +217,9 @@ host() {
     pve-npiv login $A > /dev/null
     raid=$(host_disk 3) pool=$(host_disk 4)
     sleep 3
-    check "the host does not start the RAID" not grep "^md" /proc/mdstat
+    if command -v mdadm > /dev/null; then
+        check "the host does not start the RAID" without "^md" cat /proc/mdstat
+    fi
     check "the host does not import the pool" not zpool list labpool
     # What Proxmox VE does if a storage of the type "zfspool" is not there
     zpool import -d /dev/disk/by-id -a -o cachefile=none > $log 2>&1
@@ -227,7 +236,7 @@ host() {
     vgchange -ay > /dev/null 2>&1
     check "the volume of the VM is not active on the host" not ls /dev/mapper/labvg-lv
     check "no other links to the disks of the VMs" no_links
-    check "no partitions of multipath devices" not sh -c 'dmsetup ls | grep -- "-part"'
+    check "no partitions of multipath devices" without "-part" dmsetup ls
 }
 
 # Write and read back all the time, and note errors and pauses
@@ -267,7 +276,10 @@ paths() {
     check "fabric a is down" sh -c "pve-npiv luns $A | grep '1 of 2'"
     link a enable
     sleep 12
-    check "fabric a is back" sh -c "! pve-npiv luns $A | grep '1 of 2'"
+    check "fabric a is back" without "1 of 2" pve-npiv luns $A
+    systemctl restart multipathd
+    sleep 5
+    check "all paths are there after a restart of multipathd" without "[01] of 2" pve-npiv luns $A
     link_down b
     sleep 12
     link_down a
@@ -326,7 +338,7 @@ identity() {
     map $A 6 plain
     check "a LUN without a WWID is refused" refused "does not report a WWID for LUN 6" pve-npiv attach $A 6
     check "it is ignored if all LUNs are attached" pve-npiv attach $A
-    check "it is not in the configuration" not grep "lun-6\|_none" /etc/pve/qemu-server/$A.conf
+    check "it is not in the configuration" without "lun-6\|_none" cat /etc/pve/qemu-server/$A.conf
     unmap $A 6
 }
 
@@ -352,8 +364,7 @@ change() {
     sleep 1
     check "the guest does not see it any more" guest $A "! lsblk -dbno SIZE | grep -x ' *$((300 << 20))'"
     unmap $A 7
-    pve-npiv rescan $A > $log
-    check "the host does not see it any more" not grep "^7 " $log
+    check "the host does not see it any more" without "^7 " pve-npiv rescan $A
 }
 
 lifecycle() {
@@ -401,7 +412,7 @@ copies() {
     rm -f $work/vzdump-qemu-*
     must "backup" vzdump $B --dumpdir $work --mode snapshot
     must "restore as another VM" qmrestore $work/vzdump-qemu-$B-*.vma $C
-    check "the copy has no LUNs" not grep "^scsi.*npiv" /etc/pve/qemu-server/$C.conf
+    check "the copy has no LUNs" without "^scsi.*npiv" cat /etc/pve/qemu-server/$C.conf
     qm set $C --scsi1 "$disk" > /dev/null
     check "it does not start with a LUN of VM $B" refused "not the Fibre Channel port" qm start $C
     sed 's/^#.*//' /etc/pve/pve-npiv/$B.conf > /etc/pve/pve-npiv/$C.conf
@@ -424,7 +435,7 @@ others() {
     udevadm settle
     lun=$(lun_0 $name)
     check "another virtual port sees its LUN" sh -c "ls '$lun/block' | grep sd"
-    check "its disk has no name for a VM" not sh -c "ls $d/path | grep $name"
+    check "its disk has no name for a VM" without $name ls $d/path
     if [ ! -e /etc/udev/rules.d/59-vfc-npiv.rules ]; then
         check "its disk has its normal links" not no_links
     fi
@@ -462,13 +473,13 @@ remove() {
     for vm in $A $B; do
         qm stop $vm
         check "remove the ports of VM $vm" pve-npiv remove $vm
-        check "no disks are left in VM $vm" not grep "by-npiv\|^hookscript" /etc/pve/qemu-server/$vm.conf
+        check "no disks are left in VM $vm" without "by-npiv\|^hookscript" cat /etc/pve/qemu-server/$vm.conf
         qm destroy $vm
     done
     check "no virtual ports are left" not ls /sys/class/fc_vports/*/port_name
-    check "no links are left" not find $d -type l -name '*-*'
-    check "no multipath devices are left" not grep npiv /sys/block/dm-*/dm/uuid
-    check "multipathd has forgotten the disks" not grep "^/npiv" /etc/multipath/wwids
+    check "no links are left" [ -z "$(find $d -type l 2> /dev/null)" ]
+    check "no multipath devices are left" without npiv dmsetup ls
+    check "multipathd has forgotten the disks" without "^/npiv" cat /etc/multipath/wwids
     check "no configuration is left" not ls /etc/pve/pve-npiv/*.conf
 }
 
