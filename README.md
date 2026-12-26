@@ -211,10 +211,13 @@ ports do not log in without them. For the LUNs of the VMs,
 
 - there are no links in `/dev/disk`, except in `by-npiv`, and the host does not
   search for partitions,
-- LVM does not see the volume groups. The installation adds an entry to
-  `global_filter` in `/etc/lvm/lvm.conf` for this. If your filter also has
-  entries that accept devices (`a|...|`), check that `vgs` does not show the
-  volume groups of the guests,
+- LVM does not see the volume groups. The installation adds two entries to
+  `global_filter` in `/etc/lvm/lvm.conf` for this. They have no effect if the
+  filter also accepts the disks by another name, for example with `a|.*|` or
+  `a|/dev/sd.*|`. The ports do not log in then. Accept the disks of the host by
+  their links in `/dev/disk/by-id` instead, the disks of the VMs have none there.
+  With `user_friendly_names` in `multipath.conf`, this also applies to
+  `a|/dev/mapper/.*|`,
 - Linux software RAID does not start by itself,
 - Proxmox VE does not find ZFS pools when it activates a storage.
 

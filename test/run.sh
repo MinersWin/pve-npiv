@@ -196,6 +196,14 @@ cat > "$R/bin/multipath" <<'EOF2'
 #!/bin/sh
 echo "$*" >> "$PVE_NPIV_ROOT/multipath.log"
 EOF2
+# The last global_filter in lvm.conf, or the default
+cat > "$R/bin/lvmconfig" <<'EOF2'
+#!/usr/bin/perl -0777n
+BEGIN { @ARGV = "$ENV{PVE_NPIV_ROOT}/etc/lvm/lvm.conf" }
+s/^\s*#.*//mg;
+my ($filter) = /.*global_filter\s*=\s*(\[.*?\]\s|"[^"]*")/s;
+print 'global_filter=', $filter // '["a|.*|"]', "\n";
+EOF2
 chmod 755 "$R"/bin/*
 put proc/sys/kernel/hostname pve1
 put rport_state Online
@@ -569,7 +577,7 @@ is "the configuration is removed" [ ! -e "$conf/100.conf" ]
 # LVM
 lvm=$R/etc/lvm/lvm.conf
 mkdir -p "$R/etc/lvm"
-ours='^[^#]*"r|^/dev/disk/by-npiv/|"'
+ours='^[^#]*"r|^/dev/disk/by-npiv/|", "r|^/dev/mapper/npiv-|"'
 filter() {
     printf '%b' "$2" > "$lvm"
     cp "$lvm" "$R/lvm.old"
@@ -584,9 +592,43 @@ filter() {
 filter "no filter" 'devices {\n\t# global_filter = [ "a|.*|" ]\n}\n'
 filter "filter of Proxmox VE" 'devices {\n}\ndevices {\n     # added\n     global_filter=["r|/dev/zd.*|","r|/dev/rbd.*|"]\n}\n'
 filter "filter over several lines" 'devices {\n\tglobal_filter = [\n\t\t"r|/dev/zd.*|"\n\t]\n}\n'
+# The host has the disks sda and dm-0, so sdb and dm-1 are next
+mkdir -p "$R/sys/block/sda" "$R/sys/block/dm-0"
+filter "all of /dev/mapper is accepted" 'devices {\n\tglobal_filter = [ "a|^/dev/sda|", "a|/dev/mapper/.*|", "r|.*|" ]\n}\n'
+filter "a list in one line" 'devices { filter=["a|.*|"]\nglobal_filter=["r{/dev/zd}"] }\n'
+# works TEXT FILTER: this one rejects the disks already
+works() {
+    printf 'devices {\n\tglobal_filter = %s\n}\n' "$2" > "$lvm"
+    cp "$lvm" "$R/lvm.old"
+    is "LVM filter, $1" "$tool" lvm-filter on
+    is "it stays as it is, $1" cmp "$lvm" "$R/lvm.old"
+}
+works "the user has written it differently" '[ "a/.*sda/", "r(by-npiv)" ]'
+works "all others are rejected" '["a|^/dev/disk/by-id/|", "r|.*|"]'
+works "one pattern" '"r|.|"'
+works "escaped characters" '[ "a|^/dev/sd\\.|", "a|^/dev/\w+|", "a|^/dev/sd.{0}|", "r|/.*|" ]'
+# useless TEXT PATTERN NAME: this one accepts the device, whatever comes first
+useless() {
+    printf 'devices {\n\tglobal_filter = [ "%s", "r|.*|" ]\n}\n' "$2" > "$lvm"
+    fails "LVM filter, $1" "accepts $3, because it has \"a" "$tool" lvm-filter on
+    fails "login, $1" "accepts $3, because it has \"a" "$tool" login 101
+    is "no virtual port was created" no_vports
+}
+useless "everything is accepted" "a|.*|" /dev/dm-1
+useless "all SCSI disks are accepted" "a|/dev/sd.*|" /dev/sdb
+useless "all partitions are accepted" "a|^/dev/sd[a-z][0-9]|" /dev/sdb1
+useless "all of /dev/mapper and dm-N are accepted" "a#/dev/(mapper/|dm-[0-9]+)#" /dev/dm-1
+printf 'devices {\n\tglobal_filter = [ "a|(|" ]\n}\n' > "$lvm"
+fails "a filter that nobody understands" "cannot understand" "$tool" login 101
+# The names of the devices are known when they are there
+printf 'devices {\n\tglobal_filter = [ "a|^/dev/sdbb$|", "r|.*|" ]\n}\n' > "$lvm"
+is "login" "$tool" login 101
+fails "attach if LVM uses the disk" "accepts /dev/sdbb" "$tool" attach 101 1
+is "logout" "$tool" logout 101
+rm -r "$R/sys/block/sda" "$R/sys/block/dm-0"
 rm "$lvm"
 fails "LVM filter without lvm.conf" "cannot read .*lvm.conf" "$tool" lvm-filter on
-fails "login without lvm.conf" "cannot add its filter: cannot read .*lvm.conf" "$tool" login 101
+fails "login without lvm.conf" "cannot read .*lvm.conf" "$tool" login 101
 is "no virtual port was created" no_vports
 printf 'devices {\n}\n' > "$lvm"
 is "login adds the filter" "$tool" login 101

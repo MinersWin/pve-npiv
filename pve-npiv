@@ -40,7 +40,8 @@ my $BLOCK = "$ROOT/sys/block";
 my $HOOKSCRIPT = 'local:snippets/pve-npiv';
 my $DISK_OPTIONS = 'backup=0,shared=1';
 my $PATH_OPTIONS = 'backup=0,scsiblock=1,shared=1';
-my $LVM_PATTERN = '"r|^/dev/disk/by-npiv/|"';
+# The second one is for filters that accept all of /dev/mapper
+my $LVM_PATTERNS = '"r|^/dev/disk/by-npiv/|", "r|^/dev/mapper/npiv-|"';
 my $LVM_BEGIN = '# added by pve-npiv: the disks of virtual machines are not for this host';
 
 my $MAX_PORTS = 255;             # the number of the port has 8 bits in its name
@@ -640,7 +641,7 @@ sub vm_maps {
     for my $dir (glob("$BLOCK/dm-*")) {
         next if attr("$dir/dm/uuid") !~ /^mpath-npiv-($conf->{wwnn}-.*)/;
         my ($name, @paths) = ($1, map { s!.*/!!r } glob("$dir/slaves/*"));
-        $maps{$name} = { name => attr("$dir/dm/name"), dev => $dir =~ s!.*/!!r, paths => \@paths };
+        $maps{$name} = { link => $name, name => attr("$dir/dm/name"), dev => $dir =~ s!.*/!!r, paths => \@paths };
     }
     return %maps;
 }
@@ -743,9 +744,9 @@ sub check_identity {
 sub wait_disks {
     my ($conf, $vm, @names) = @_;
 
-    my (%error, %answer);
+    my ($san, %error, %answer);
     wait_until($LUN_TIMEOUT, sub {
-        my $san = san_state($conf);
+        $san = san_state($conf);
         check_identity($conf, $vm, $san, @names);
         %error = map { $_ => disk_error($san, $_) // '' } @names;
         delete @error{ grep { !$error{$_} } keys %error };
@@ -753,6 +754,8 @@ sub wait_disks {
         $answer{$_} = multipathd('add', 'map', "npiv-$_") for grep { $error{$_} =~ /^multipathd/ } keys %error;
         return !grep { $_->{own} } vports_of($conf);
     });
+    # Only now it is known how the devices are called
+    check_lvm($san->{paths}, [values %{ $san->{maps} }]) if !%error;
     return if !%error;
     die "VM $conf->{vmid} cannot use these LUNs:\n" . join('', map {
         '  ' . show_disk($vm, $_) . ": $error{$_}"
@@ -859,8 +862,7 @@ sub check_host {
     my ($rule) = grep { -e || -l } map { "$ROOT$_/udev/rules.d/$UDEV_RULE" } qw(/etc /run /usr/local/lib /usr/lib);
     die "the udev rule $UDEV_RULE is missing or turned off. Without it, this host would use the disks of the"
         . " VMs. Install pve-npiv again\n" if !$rule || !-s $rule;
-    eval { lvm_filter(1); 1 }
-        or die "LVM on this host would use the volume groups of the VMs, because pve-npiv cannot add its filter: $@";
+    lvm_filter(1);
     return;
 }
 
@@ -944,27 +946,79 @@ sub lvm_filter {
         return if !$on && $! == ENOENT;
         die "cannot read $LVM_CONF: $!\n";
     }
+    # What the next disks could be called
+    my ($sd, $dm) = ('a', 0);
+    $sd++ while -e "$BLOCK/sd$sd";
+    $dm++ while -e "$BLOCK/dm-$dm";
+    my ($port, $id) = ('2000020000000001', 'naa.60000000000000000000000000000001');
+    my @next = ([{ disk => "sd$sd", name => path_name($port, $port, 0, $id) }],
+        [{ dev => "dm-$dm", name => "npiv-$port-$id", link => "$port-$id" }]);
+    return if $on && !lvm_problem(@next);
+
     my $new = $data;
+    $new =~ s/^\Q$LVM_BEGIN\E\ndevices \{\n\tglobal_filter=\[ \Q$LVM_PATTERNS\E \]\n\}\n//m;
+    $new =~ s/ \Q$LVM_PATTERNS\E, //g;
     if ($on) {
-        return if $data =~ /^\s*global_filter\s*=[^#]*?\Q$LVM_PATTERN\E/m;
-        # The last one counts
-        if ($new !~ s/\A(.*^[ \t]*global_filter[ \t]*=[ \t]*\[)/$1 $LVM_PATTERN, /ms) {
+        # The last one counts.  A single pattern does not need to be a list
+        $new =~ s/^([ \t]*global_filter[ \t]*=[ \t]*)("(?:[^"\\]|\\.)*")/$1\[$2]/mg;
+        if ($new !~ s/\A(.*^[ \t]*global_filter[ \t]*=[ \t]*\[)/$1 $LVM_PATTERNS, /ms) {
             $new =~ s/\n*\z/\n/;
-            $new .= "$LVM_BEGIN\ndevices {\n\tglobal_filter=[ $LVM_PATTERN ]\n}\n";
+            $new .= "$LVM_BEGIN\ndevices {\n\tglobal_filter=[ $LVM_PATTERNS ]\n}\n";
         }
-        info("Adding the disks of virtual machines to global_filter in $LVM_CONF");
-        complain("global_filter in $LVM_CONF accepts devices with an 'a' pattern. Check that it does"
-            . ' not accept all /dev/sd*, or this host sees the volume groups of the VMs')
-            if $new =~ /^\s*global_filter\s*=[^#\n]*"a/m;
-    } else {
-        $new =~ s/^\Q$LVM_BEGIN\E\ndevices \{\n\tglobal_filter=\[ \Q$LVM_PATTERN\E \]\n\}\n//m;
-        $new =~ s/ \Q$LVM_PATTERN\E, //g;
-        return if $new eq $data;
     }
-    my $mode = (stat($LVM_CONF))[2] & oct(7777);
-    write_file($LVM_CONF, $new);
-    chmod($mode, $LVM_CONF);
+    if ($new ne $data) {
+        info("Adding the disks of virtual machines to global_filter in $LVM_CONF") if $on;
+        my $mode = (stat($LVM_CONF))[2] & oct(7777);
+        write_file($LVM_CONF, $new);
+        chmod($mode, $LVM_CONF);
+    }
+    check_lvm(@next) if $on;
     return;
+}
+
+# Which of these paths and multipath devices would LVM use?  It tests every name
+# of a device on its own, and the first pattern that matches this name counts.
+# LVM uses the device if it accepts one of the names, or if no pattern matches.
+sub lvm_problem {
+    my ($paths, $maps) = @_;
+
+    open(my $fh, '-|', 'lvmconfig', '--type', 'full', 'devices/global_filter') or die "cannot run lvmconfig: $!\n";
+    my $out = join('', <$fh>);
+    close($fh) or die "lvmconfig cannot read the configuration of LVM\n";
+    my @patterns = map { s/\\([\\"])/$1/gr } $out =~ /"((?:[^"\\]|\\.)*)"/g;
+    my %regex;
+    for my $pattern (@patterns) {
+        # These characters have a meaning in Perl, but not in LVM
+        my $regex = substr($pattern, 2, -1) =~ s/\\([^nrt])|([{}])/quotemeta($1 \/\/ $2)/ger;
+        $regex{$pattern} = eval { qr/$regex/ } // die "cannot understand \"$pattern\" in global_filter of LVM\n";
+    }
+
+    my @devices = map { ["/dev/$_->{dev}", "/dev/mapper/$_->{name}", "/dev/disk/by-npiv/$_->{link}"] } @$maps;
+    for my $path (grep { $_->{disk} } @$paths) {
+        push @devices, ["/dev/$path->{disk}", "/dev/disk/by-npiv/$path->{name}"],
+            ["/dev/$path->{disk}1", "/dev/disk/by-npiv/$path->{name}_part1"];
+    }
+    for my $names (@devices) {
+        my $rejected = 0;
+        for my $name (@$names) {
+            my ($first) = grep { $name =~ $regex{$_} } @patterns;
+            next if !defined($first);
+            return "accepts $name, because it has \"$first\". Use links in /dev/disk/by-id for the disks of this host"
+                . ' instead. The disks of the VMs have none, so "a|^/dev/disk/by-id/|" does not accept them'
+                if $first =~ /^a/;
+            $rejected = 1;
+        }
+        return "does not reject $names->[0]. Add $LVM_PATTERNS to it" if !$rejected;
+    }
+    return;
+}
+
+sub check_lvm {
+    my ($paths, $maps) = @_;
+
+    my $problem = lvm_problem($paths, $maps) // return;
+    die "LVM on this host would use the volume groups of the VMs. Its global_filter $problem. See 'lvmconfig"
+        . " devices/global_filter', and 'man lvm.conf'\n";
 }
 
 # Hookscript
