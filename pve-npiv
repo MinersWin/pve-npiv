@@ -1355,18 +1355,23 @@ sub cmd_restore {
         my $vm = load_vm($vmid);
         my $conf = need_conf($vmid);
         check_foreign($vmid, $vm, $conf);
+        die "VM $vmid is running, stop it first\n" if vm_running($vmid);
         my $port = '[0-9a-f]{16}-';
-        my (%disks, @notes);
+        my (%disks, %ids, @notes);
         for my $line (@{ $vm->{notes} }) {
             my ($slot, $place, $id, $options) = $line =~ m!^((?:scsi|virtio|sata|ide)\d+):[ ]/dev/disk/by-npiv/
                 (path/$port$port(?:lun-\d+-)|$port)([\w.-]+)(.*)!x;
             if ($slot) {
+                push @{ $ids{$slot} }, $id;
                 $disks{$slot} = { single => scalar($place =~ /^path/), id => $id, options => $options };
             } else {
                 push @notes, $line;
             }
         }
         die "there are no disks from pve-npiv in the notes of VM $vmid\n" if !%disks;
+        my @twice = map { "  $_: " . join(', ', @{ $ids{$_} }) . "\n" } grep { @{ $ids{$_} } > 1 } sort keys %ids;
+        die "nothing was changed, because the notes of VM $vmid have more than one line for these disks:\n"
+            . join('', @twice) . "Delete the lines that are out of date\n" if @twice;
         print STDERR "pve-npiv: $_" for refresh($conf, $vm);
         check_identity($conf, $vm, san_state($conf), attached($vm));
 

@@ -277,11 +277,13 @@ snapshots or the replication of the storage system for the data.
 The port names are not in the backup either. Save the file
 `/etc/pve/pve-npiv/100.conf`, too. To restore the VM:
 
-1. Restore the backup with the same VMID.
-2. If `/etc/pve/pve-npiv/100.conf` is gone, copy it back, without the line that
+1. If the old VM still exists on another host, make sure that it is off, even if you
+   cannot reach this host. Otherwise two VMs write to the same LUNs.
+2. Restore the backup with the same VMID.
+3. If `/etc/pve/pve-npiv/100.conf` is gone, copy it back, without the line that
    begins with `node:`. If you have no copy, `pve-npiv add 100` creates new port
    names, and you have to change the zoning and the LUN mapping.
-3. Run `pve-npiv restore 100` and start the VM.
+4. Run `pve-npiv restore 100` and start the VM.
 
 Proxmox VE has put the lines of the disks into the notes of the VM. `restore`
 finds the LUNs by their WWID, adds the disks with their old numbers and options,

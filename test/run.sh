@@ -612,6 +612,10 @@ restore_fails "restore if a LUN is missing" "scsi5: naa.c: the storage system do
 restore_fails "restore if the number is in use" "scsi4: naa.b: the VM has another disk scsi4" "scsi4: local:1"
 restore_fails "restore if the LUN is attached" "scsi0: naa.a: this LUN is attached as scsi7" "scsi7: $d/$wwnn-naa.a,backup=0"
 restore_fails "restore of the same LUN twice" "scsi6: naa.a: the notes have this LUN more than once" "#scsi6: $d/$old-naa.a"
+restore_fails "restore of the same number twice" "^  scsi0: naa.a, naa.c$" "#scsi0: $d/$old-naa.c"
+running
+restore_fails "restore of a running VM" "VM 100 is running, stop it first" "memory: 512"
+rm "$R/proc/4711/cmdline"
 put $vmdir/100.conf "$disks"
 is "logout" "$tool" logout 100
 
