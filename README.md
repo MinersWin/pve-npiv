@@ -227,11 +227,12 @@ move with the VM, and the zoning stays as it is.
   logged in on the old node, they are logged out there first.
 - If the old node has failed, high availability starts the VM on another node
   after the watchdog has reset the old one.
-- Without high availability, nobody knows whether a node that is offline is really
-  switched off. If it has only lost its network, the VM is still running there, and
-  a second one with the same port names would destroy the data. So if you move the
-  configuration of the VM to another node by hand, the start is refused. Make sure
-  that the old node is off, then run `pve-npiv takeover 100` and start the VM.
+- In all other cases, nobody knows whether a node that is offline is really switched
+  off: without high availability, while it is disarmed, or if you have moved the
+  configuration of the VM to another node by hand. If the old node has only lost its
+  network, the VM is still running there, and a second one with the same port names
+  would destroy the data. So the start is refused. Make sure that the old node is
+  off, then run `pve-npiv takeover 100` and start the VM.
 - The start is also refused if the list of the nodes cannot be read, or if the old
   node is not in the cluster any more. In the second case, `takeover` helps, too.
 - Live migration is not possible. It needs the LUNs on both nodes at the same

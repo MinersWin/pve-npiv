@@ -352,25 +352,47 @@ is "takeover" "$tool" takeover 100
 is "start after the takeover" start 100
 is "stop" stop 100
 
-# High availability: the node was fenced if it had an active watchdog
+# High availability: the node was fenced if it had an active watchdog and the
+# HA manager has moved the VM to this node after that
 ha() { printf 'vm: 1000\n\tstate started\n\nvm: 100\n\tgroup x\n\tstate %s\n\nct: 5\n' "$1" > "$R/etc/pve/ha/resources.cfg"; }
-lrm() { put etc/pve/nodes/pve2/lrm_status "{\"state\":\"$1\",\"mode\":\"active\",\"timestamp\":$(($(date +%s) - $2))}"; }
+# lrm STATE MODE AGE: the last status of the other node
+lrm() { put etc/pve/nodes/pve2/lrm_status "{\"state\":\"$1\",\"mode\":\"$2\",\"timestamp\":$(($(date +%s) - $3))}"; }
+# manager NODE STATE [MORE]: where the HA manager has the VM
+manager() { put etc/pve/ha/manager_status "{${3:-}\"service_status\":{\"vm:100\":{\"node\":\"$1\",\"state\":\"$2\"}}}"; }
+refused() { fails "$1" "takeover 100" start 100; }
 mkdir -p "$R/etc/pve/ha"
 there
 ha started
-fails "start by HA without a status of the other node" "takeover 100" start 100
-lrm wait_for_agent_lock 600
-fails "start by HA if the other node had no watchdog" "takeover 100" start 100
-lrm active 20
-fails "start by HA before the watchdog has expired" "takeover 100" start 100
-lrm active 130
+manager pve1 started
+refused "start by HA without a status of the other node"
+lrm wait_for_agent_lock active 600
+refused "start by HA if the other node had no watchdog"
+lrm active restart 600
+refused "start by HA if the other node has stopped its watchdog"
+lrm active active 20
+refused "start by HA before the watchdog has expired"
+lrm active active 130
 ha ignored
-fails "start of a VM that HA ignores" "takeover 100" start 100
-is "the ports stay with the other node" is_there
+refused "start of a VM that HA ignores"
 ha started
+manager pve2 started
+refused "start after the VM was moved by hand"
+manager pve1 freeze
+refused "start of a VM that HA has frozen"
+manager pve1 started '"disarm":{"mode":"freeze","state":"disarmed"},'
+refused "start while HA is disarmed"
+rm "$R/etc/pve/ha/manager_status"
+refused "start without a status of the HA manager"
+put etc/pve/ha/manager_status '{"service_status":'
+refused "start with a broken status of the HA manager"
+put etc/pve/ha/manager_status '{"service_status":[]}'
+refused "start with an unknown status of the HA manager"
+is "only one line about it" [ "$(wc -l < "$R/out")" -eq 1 ]
+is "the ports stay with the other node" is_there
+manager pve1 started
 is "start by HA after the other node was fenced" start 100
 is "stop" stop 100
-rm "$R/etc/pve/ha/resources.cfg"
+rm -r "$R/etc/pve/ha"
 
 # a restored copy, and a copied configuration
 put $vmdir/103.conf "scsi0: $d/$wwnn-naa.a,backup=0,shared=1"

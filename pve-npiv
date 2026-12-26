@@ -789,16 +789,30 @@ sub cluster_node {
     return $node && defined($node->{online}) ? $node : undef;
 }
 
-# Has the HA stack started this VM here after the other node has failed?  It
-# waits until the watchdog has reset the node.  The watchdog is only active
-# while the node has HA services, which its last status shows.
+# Has the HA stack started this VM here after the other node has failed?  The HA
+# manager waits until the watchdog has reset the node.  Only then does it write
+# down that the VM belongs to this node, and the VM starts.  This alone is not
+# enough: it is the same if somebody has moved the VM by hand and added it to HA
+# again.  So the watchdog must have been active, too.  It is not while HA is
+# disarmed, and after the service on the other node was restarted or stopped.
 sub fenced {
     my ($vmid, $node) = @_;
 
-    my ($service) = (read_file("$ROOT/etc/pve/ha/resources.cfg") // '') =~ /^vm:[ \t]*$vmid[ \t]*\n((?:[ \t]+\S.*\n?)*)/m;
-    return 0 if !defined($service) || $service =~ /^\s*state\s+ignored/m;
-    my $lrm = eval { JSON::PP::decode_json(read_file("$NODES_DIR/$node/lrm_status")) };
-    return $lrm && ($lrm->{state} // '') eq 'active' && time() - ($lrm->{timestamp} // time()) > $FENCE_TIME;
+    my ($resource) = (read_file("$ROOT/etc/pve/ha/resources.cfg") // '') =~ /^vm:[ \t]*$vmid[ \t]*\n((?:[ \t]+\S.*\n?)*)/m;
+    return 0 if !defined($resource) || $resource =~ /^\s*state\s+ignored/m;
+    # Anything unexpected in these files means no
+    return eval {
+        use warnings FATAL => 'all';
+        my $manager = JSON::PP::decode_json(read_file("$ROOT/etc/pve/ha/manager_status"));
+        my $service = $manager->{service_status}->{"vm:$vmid"};
+        my $lrm = JSON::PP::decode_json(read_file("$NODES_DIR/$node/lrm_status"));
+        !exists($manager->{disarm})
+            && $service->{node} eq nodename()
+            && $service->{state} eq 'started'
+            && $lrm->{state} eq 'active'
+            && $lrm->{mode} eq 'active'
+            && time() - $lrm->{timestamp} > $FENCE_TIME;
+    };
 }
 
 # Remember where the ports are logged in, and make sure that it is nowhere
