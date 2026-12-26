@@ -106,6 +106,12 @@ maps() { grep -l "$(wwn "$1" wwnn)" /sys/block/dm-*/dm/uuid; }
 # sizes of the disks in the guest in MiB, the smallest first
 disks() { guest "$1" "lsblk -dbno TYPE,SIZE | awk '\$1 == \"disk\" {print \$2 / 1048576}' | sort -n | xargs"; }
 is() { echo "$1"; [ "${1% }" = "$2" ]; }
+# both_paths VMID: all its LUNs have two paths, and they work
+both_paths() {
+    pve-npiv luns "$1" > $work/luns
+    cat $work/luns
+    awk '/^[0-9]/ {n++; good += / 2 of 2 /} END {exit !(n && n == good)}' $work/luns
+}
 # detach_later LUN BYTES: Proxmox VE cannot remove it from the running VM
 detach_later() {
     qm set $A --hotplug network,usb > /dev/null
@@ -284,10 +290,10 @@ paths() {
     check "fabric a is down" sh -c "pve-npiv luns $A | grep '1 of 2'"
     link a enable
     sleep 12
-    check "fabric a is back" without "1 of 2" pve-npiv luns $A
-    systemctl restart multipathd
+    check "fabric a is back" both_paths $A
+    check "restart multipathd" systemctl restart multipathd
     sleep 5
-    check "all paths are there after a restart of multipathd" without "[01] of 2" pve-npiv luns $A
+    check "all paths are there after that" both_paths $A
     link_down b
     sleep 12
     link_down a
