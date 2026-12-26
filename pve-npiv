@@ -863,8 +863,9 @@ sub claim {
 sub check_host {
     # Where udev looks for rules.  An empty file turns a rule off
     my ($rule) = grep { -e || -l } map { "$ROOT$_/udev/rules.d/$UDEV_RULE" } qw(/etc /run /usr/local/lib /usr/lib);
-    die "the udev rule $UDEV_RULE is missing or turned off. Without it, this host would use the disks of the"
-        . " VMs. Install pve-npiv again\n" if !$rule || !-s $rule;
+    my $text = 'Without it, this host would use the disks of the VMs';
+    die "the udev rule $UDEV_RULE is missing. $text. Install pve-npiv again\n" if !$rule;
+    die "the file $rule is empty and turns the udev rule of pve-npiv off. $text. Delete this file\n" if !-s $rule;
     lvm_filter(1);
     return;
 }

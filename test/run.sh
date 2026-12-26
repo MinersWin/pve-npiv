@@ -683,11 +683,11 @@ is "logout" "$tool" logout 101
 
 # The udev rule
 rm "$R/$rule"
-fails "login without the udev rule" "udev rule .* missing or turned off" "$tool" login 101
+fails "login without the udev rule" "udev rule .* is missing.*Install pve-npiv again" "$tool" login 101
 put $rule rule
 mkdir -p "$R/etc/udev/rules.d"
 ln -s /dev/null "$R/etc/udev/rules.d/57-pve-npiv.rules"
-fails "login if the udev rule is turned off" "udev rule .* missing or turned off" "$tool" login 101
+fails "login if the udev rule is turned off" "file .*/etc/udev/rules.d/57-pve-npiv.rules .*Delete this file" "$tool" login 101
 is "no virtual port was created" no_vports
 rm "$R/etc/udev/rules.d/57-pve-npiv.rules"
 is "login with the udev rule" "$tool" login 101
