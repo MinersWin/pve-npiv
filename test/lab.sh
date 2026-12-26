@@ -106,11 +106,12 @@ maps() { grep -l "$(wwn "$1" wwnn)" /sys/block/dm-*/dm/uuid; }
 # sizes of the disks in the guest in MiB, the smallest first
 disks() { guest "$1" "lsblk -dbno TYPE,SIZE | awk '\$1 == \"disk\" {print \$2 / 1048576}' | sort -n | xargs"; }
 is() { echo "$1"; [ "${1% }" = "$2" ]; }
-# both_paths VMID: all its LUNs have two paths, and they work
+lun_count() { pve-npiv luns "$1" | grep -c '^[0-9]'; }
+# both_paths VMID NUMBER: it has this many LUNs, all with two paths that work
 both_paths() {
     pve-npiv luns "$1" > $work/luns
     cat $work/luns
-    awk '/^[0-9]/ {n++; good += / 2 of 2 /} END {exit !(n && n == good)}' $work/luns
+    awk -v want="$2" '/^[0-9]/ {n++; good += / 2 of 2 /} END {exit !(n == want && n == good)}' $work/luns
 }
 # links PATTERN: all disks, partitions and multipath devices of the VMs have a
 # link in by-npiv, and no others in /dev/disk.  The filter for LVM relies on it.
@@ -300,6 +301,8 @@ link_down() {
     for vm in $A $B; do qm resume $vm; done
 }
 paths() {
+    local luns
+    luns=$(lun_count $A)
     guest $A "echo '$(echo "$load" | base64 -w 0)' | base64 -d > /run/load.sh; dmesg -C
         systemd-run -q --unit load bash /run/load.sh"
     sleep 3
@@ -308,10 +311,10 @@ paths() {
     check "fabric a is down" sh -c "pve-npiv luns $A | grep '1 of 2'"
     link a enable
     sleep 12
-    check "fabric a is back" both_paths $A
+    check "fabric a is back" both_paths $A "$luns"
     check "restart multipathd" systemctl restart multipathd
     sleep 5
-    check "all paths are there after that" both_paths $A
+    check "all paths are there after that" both_paths $A "$luns"
     link_down b
     sleep 12
     link_down a
