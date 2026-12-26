@@ -225,9 +225,10 @@ Otherwise the ports do not log in. Use the links in `/dev/disk/by-id`, for examp
 `/dev/md`, or `/dev/mapper/` and a digit. Entries like `a|.*|`, `a|/dev/sd.*|` or
 `a|/dev/mapper/.*|` are not.
 
-If you have turned on `use_devicesfile` in `lvm.conf`, LVM only uses the devices in
-that file and ignores the filter. If this host has used a LUN itself, remove it from
-the file with `lvm lvmdevices --deldev /dev/sdX` before you give it to a VM.
+If LVM uses a devices file (`use_devicesfile` in `lvm.conf`), it ignores the filter
+and uses every device in this file. `lvm lvmdevices` shows them. If a LUN that you
+want to give to a VM is among them, remove it with `lvm lvmdevices --deldev` and the
+name of the device there, which is not `/dev/sdX` for a LUN with several paths.
 
 This does not stop you from doing it by hand: `zpool import` and `mdadm
 --assemble --scan` search all disks, and the LUNs are in the list of disks of the
