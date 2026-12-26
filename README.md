@@ -7,6 +7,12 @@ WWPN. You zone the VM and map LUNs to it like to any other server, and the guest
 sees them as SCSI disks. It works with every guest that has a driver for the
 SCSI controllers of Proxmox VE, and the VM can boot from a LUN.
 
+**Nobody has tried pve-npiv with a real Fibre Channel adapter yet.** It has only
+been used with Fibre Channel in software: the FCoE driver of Linux and the
+storage system LIO. Try it with a VM that you can lose.
+[Reports](https://github.com/MinersWin/pve-npiv/issues) are welcome, also if
+everything works.
+
 It uses NPIV, a function of the Fibre Channel adapters in the host: many ports
 share one adapter. Proxmox VE stays as it is. pve-npiv is one program that
 Proxmox VE runs as hookscript of the VM, and one udev rule.
@@ -16,14 +22,10 @@ There are two other ways to give a LUN to a VM:
 - Map the LUN to the hosts and pass the disk through (`qm set 100 --scsi1
   /dev/disk/by-id/...`). Then the storage system only knows the hosts. All hosts
   of the cluster see the LUNs of all VMs, all the time. With pve-npiv, a LUN is
-  only visible to the port of its VM, and only while the VM runs.
-- Pass the whole adapter through with PCI passthrough. Then the VM has a port of
-  its own, but then neither the host nor another VM can use this adapter.
-
-pve-npiv has only been used with the software Fibre Channel stack of Linux.
-**Nobody has tried it with a real adapter yet.** Try it with a VM that you can
-lose. [Reports](https://github.com/MinersWin/pve-npiv/issues) are welcome, also
-if everything works.
+  only visible to the port of its VM, and only on the host where this port is
+  logged in. Normally that is while the VM runs.
+- Pass the whole adapter through with PCI passthrough. The VM then has a port of
+  its own, but neither the host nor any other VM can use that adapter.
 
 ## Requirements
 
@@ -44,7 +46,9 @@ make deb
 apt install ./pve-npiv_*_all.deb
 ```
 
-`make install` does the same without a package, and `make uninstall` removes it.
+You can also install it without a package. `make install` copies the files and
+sets up LVM and udev, but you have to install `multipath-tools` yourself.
+`make uninstall` removes the files again.
 
 ## Quick start
 
@@ -99,8 +103,9 @@ The disks can have the usual options of Proxmox VE, for example `discard=on`.
 | `pve-npiv status` | show the VMs that have virtual ports |
 | `pve-npiv add VMID` | give ports to a VM, one in each fabric. With `--via PORT`, once or more, you choose: a port of the host or a fabric |
 | `pve-npiv login VMID`, `pve-npiv logout VMID` | log the ports in and out while the VM is stopped |
+| `pve-npiv takeover VMID` | confirm that the node where the ports were logged in is switched off, see [below](#migration-and-high-availability) |
 | `pve-npiv luns VMID` | show the LUNs, their paths and disks |
-| `pve-npiv attach VMID [LUN]...` | add all LUNs to the VM, or some of them |
+| `pve-npiv attach VMID [--reservations] [LUN]...` | add all LUNs to the VM, or some of them. `--reservations` is for [persistent reservations](#persistent-reservations) |
 | `pve-npiv detach VMID LUN...` | remove LUNs from the VM |
 | `pve-npiv rescan VMID` | look for new LUNs, new sizes and new paths |
 | `pve-npiv remove VMID` | remove the ports and their disks from the VM |
@@ -108,12 +113,48 @@ The disks can have the usual options of Proxmox VE, for example `discard=on`.
 `attach`, `detach` and `rescan` also work while the VM runs. After you have
 grown a LUN on the storage system, `rescan` tells the guest.
 
+## When the ports are logged in
+
+The ports log in before the VM starts, and out after it has stopped. `login` and
+`attach` also log them in while the VM is stopped. They then stay logged in, and
+the host sees the LUNs, until the VM has run or you use `pve-npiv logout 100`.
+
+If something on the host still uses a LUN when the VM stops, for example a
+mounted file system, the ports stay logged in and the next start of the VM fails.
+The error message names the device. The VM can start again when nothing on the
+host uses it any more.
+
+## If the LUNs change
+
+A disk of the VM is tied to the WWID of its LUN, not to the number. If the storage
+system shows another LUN with the same number later, the VM does not start. While
+the VM is running, only `rescan` notices it and reports an error. If you want the
+new LUN, remove the old disk and attach the LUN:
+
+```
+pve-npiv detach 100 scsi1
+pve-npiv attach 100 5
+```
+
+You cannot attach a LUN if the storage system does not report a WWID for it. There
+would be no way to notice such a change.
+
+The WWID is part of the name of the disk. There, and in the output of pve-npiv,
+all characters except letters, digits, dots and hyphens are written as `_` and
+their hexadecimal code: a space is `_20`. If a WWID is too long for a device
+name, its SHA-256 hash is used.
+
 ## Several paths
 
 The host does the multipathing, with `multipathd` from Debian. The guest sees
-one disk for each LUN and needs no configuration. If a path fails, I/O pauses for
-about five seconds and goes on with another path. The VM also starts if one
-fabric is down.
+one disk for each LUN and needs no configuration. The VM also starts if one fabric
+is down.
+
+If a path fails, I/O pauses and goes on with another path. How long this takes
+depends on the failure. When the adapter reports that a link or a port is gone,
+it is about five seconds with the default settings of multipathd
+(`fast_io_fail_tmo`). When the link stays up and the storage system just does not
+answer, the SCSI commands have to time out first, which takes 30 seconds or more.
 
 If all paths are gone, the setting `no_path_retry` of multipathd decides how
 long the VM waits before it gets I/O errors. The default depends on the storage
@@ -129,12 +170,9 @@ overrides {
 
 ## Persistent reservations
 
-Clusters whose nodes are VMs often need SCSI persistent reservations. The normal disks
-do not support them. Attach such a LUN with
-
-```
-pve-npiv attach 100 --reservations 5
-```
+Clusters whose nodes are VMs often need SCSI persistent reservations. The normal
+disks do not support them. `pve-npiv attach 100 --reservations 5` attaches LUN 5
+in a way that does.
 
 The commands of the guest then go directly to the LUN. A reservation belongs to
 one path, so this disk has only one: if the path fails, the guest gets I/O errors
@@ -142,15 +180,26 @@ and the cluster has to move to its other node.
 
 ## The host and the contents of the LUNs
 
-The host leaves the contents alone. It does not activate RAID, LVM, ZFS or file
-systems on these disks, and there are no links to them in `/dev/disk`, except in
-`by-npiv`. Otherwise it could use the volume group of a guest as its own. For
-LVM, the installation adds an entry to `global_filter` in `/etc/lvm/lvm.conf`. If
-your filter also has entries that accept devices (`a|...|`), check that `vgs`
-does not show the volume groups of the guests.
+The host leaves the contents alone. Otherwise it could mistake the volume group of
+a guest for its own. For the LUNs of the VMs,
 
-While a VM runs, its LUNs still appear in the list of disks of the host, as
-`sdX` and `dm-N`. Do not wipe or use them there.
+- there are no links in `/dev/disk`, except in `by-npiv`, and the host does not
+  search for partitions,
+- LVM does not see the volume groups. The installation adds an entry to
+  `global_filter` in `/etc/lvm/lvm.conf` for this. If your filter also has
+  entries that accept devices (`a|...|`), check that `vgs` does not show the
+  volume groups of the guests,
+- Linux software RAID does not start by itself,
+- Proxmox VE does not find ZFS pools when it activates a storage.
+
+This does not stop you from doing it by hand: `zpool import` and `mdadm
+--assemble --scan` search all disks, and the LUNs are in the list of disks of the
+host as `sdX` and `dm-N`. Do not use or wipe them there.
+
+All this only applies to the ports that pve-npiv has created, not to other
+virtual ports on the same adapter. So you can use it on the same host as the
+device `spapr-vfc` of [qemu-ppc64](https://github.com/MinersWin/qemu-ppc64), also
+with its udev rule and `vfc-npiv shield on`.
 
 ## Migration and high availability
 
@@ -160,6 +209,15 @@ move with the VM, and the zoning stays as it is.
 - Migration of a stopped VM works, and so does high availability. The VM
   starts on the other node with the same port names. If its ports are still
   logged in on the old node, they are logged out there first.
+- If the old node has failed, high availability starts the VM on another node
+  after the watchdog has reset the old one.
+- Without high availability, nobody knows whether a node that is offline is really
+  switched off. If it has only lost its network, the VM is still running there, and
+  a second one with the same port names would destroy the data. So if you move the
+  configuration of the VM to another node by hand, the start is refused. Make sure
+  that the old node is off, then run `pve-npiv takeover 100` and start the VM.
+- The start is also refused if the list of the nodes cannot be read, or if the old
+  node is not in the cluster any more. In the second case, `takeover` helps, too.
 - Live migration is not possible. It needs the LUNs on both nodes at the same
   time, but a port name can only be logged in once. It would take a second set
   of port names for each VM, zoned and mapped as well, and a way to switch over
@@ -175,9 +233,18 @@ port0: 20:01:02:00:00:00:00:01 21:00:00:00:00:00:00:01 21:00:00:00:00:00:00:03
 
 ## Backups, snapshots and copies
 
-The disks have the option `backup=0`: `vzdump` saves the VM without them. After a
-restore they are missing in the VM, and `pve-npiv attach` adds them again. Use the
+The disks have the option `backup=0`: `vzdump` saves the VM without them. Use the
 snapshots or the replication of the storage system for the data.
+
+The port names are not in the backup either. Save the file
+`/etc/pve/pve-npiv/100.conf`, too. To restore the VM:
+
+1. Restore the backup with the same VMID.
+2. If `/etc/pve/pve-npiv/100.conf` is gone, copy it back, without the line that
+   begins with `node:`. If you have no copy, `pve-npiv add 100` creates new port
+   names, and you have to change the zoning and the LUN mapping.
+3. `pve-npiv attach 100` adds the LUNs again. Check their order with
+   `pve-npiv luns 100` if the VM boots from one of them.
 
 If you want `vzdump` to save a LUN, change this option to `backup=1`. This works
 with all disks except those for persistent reservations. A restore does not write
@@ -205,7 +272,8 @@ missing filter again.
 
 ### Differences between the drivers
 
-This is from the source of the Linux kernel, not from experience:
+This is from the source of the Linux kernel. Nobody has checked it with real
+adapters:
 
 | | `lpfc` | `qla2xxx` |
 | --- | --- | --- |
@@ -224,6 +292,9 @@ addressing method for it. With `lpfc` you need the module option for such LUNs.
   a port that the storage system has refused does not try again by itself.
 - "the switch does not support NPIV or it is disabled for this port": enable NPIV
   for the switch port of the host.
+- "storage 'local' is disabled": Proxmox VE runs pve-npiv from the directory for
+  snippets of the storage `local`, so this storage must not be disabled. It does not
+  need the content type "Snippets".
 - If QEMU itself fails to start, the ports stay logged in. The next start cleans
   this up, and `pve-npiv logout 100` does it at once.
 - A VM can only have one hookscript. If it already has one, `pve-npiv add` shows
@@ -246,10 +317,23 @@ want the connection on the host, use the iSCSI storage of Proxmox VE.
 
 `make check` runs the tests that need no privileges and no Proxmox VE.
 
-`test/lab.sh` tests everything with real VMs: boot from a LUN, zoning, lost
-paths, reservations, restarts, copies and removal. It needs a Proxmox VE machine
-that nobody depends on, for example a VM, and builds a SAN in software with
-[fcswitch](https://github.com/MinersWin/fcswitch).
+`test/lab.sh` starts two VMs with LUNs from a SAN in software
+([fcswitch](https://github.com/MinersWin/fcswitch) and LIO) and tests
+
+- booting from a LUN and zoning,
+- that the host leaves LVM, RAID and ZFS on the LUNs alone,
+- I/O while the paths fail and come back,
+- persistent reservations,
+- LUNs that are added, grown, removed or exchanged while the VM runs,
+- reboot, reset and crash of a VM, and a start without all paths or LUNs,
+- backup, and copies of a VM,
+- other virtual ports on the same adapter, and the removal.
+
+It does not cover clusters: no migration and no high availability.
+
+It needs a Proxmox VE machine that nobody depends on, for example a VM. **It
+creates the VMs 901, 902 and 903 and deletes them.** It does not start if one of
+these numbers is in use by a VM that is not from this test.
 
 ## Licence
 

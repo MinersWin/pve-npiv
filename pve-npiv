@@ -19,7 +19,7 @@ use Fcntl qw(:DEFAULT :flock);
 use File::Path qw(make_path);
 use Time::HiRes qw(sleep time);
 
-our $VERSION = '1.0.0';
+our $VERSION = '0.9.0';
 
 # Everything is below another directory in the tests
 my $ROOT = $ENV{PVE_NPIV_ROOT} // '';
