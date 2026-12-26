@@ -197,7 +197,8 @@ or hibernates a VM.
 ## The host and the contents of the LUNs
 
 The host leaves the contents alone. Otherwise it could mistake the volume group of
-a guest for its own. For the LUNs of the VMs,
+a guest for its own. A udev rule and a filter for LVM take care of this, and the
+ports do not log in without them. For the LUNs of the VMs,
 
 - there are no links in `/dev/disk`, except in `by-npiv`, and the host does not
   search for partitions,

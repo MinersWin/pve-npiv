@@ -197,6 +197,8 @@ put proc/sys/kernel/hostname pve1
 put rport_state Online
 mkdir -p "$R/udev"
 printf 'devices {\n}\n' | { mkdir -p "$R/etc/lvm"; cat > "$R/etc/lvm/lvm.conf"; }
+rule=usr/lib/udev/rules.d/57-pve-npiv.rules
+put $rule rule
 members() { put etc/pve/.members "{\"nodelist\":{\"pve1\":{\"online\":1},\"pve2\":{\"online\":$1,\"ip\":\"192.0.2.2\"}}}"; }
 members 0
 vmdir=etc/pve/nodes/pve1/qemu-server
@@ -552,8 +554,23 @@ filter "filter of Proxmox VE" 'devices {\n}\ndevices {\n     # added\n     globa
 filter "filter over several lines" 'devices {\n\tglobal_filter = [\n\t\t"r|/dev/zd.*|"\n\t]\n}\n'
 rm "$lvm"
 fails "LVM filter without lvm.conf" "cannot read .*lvm.conf" "$tool" lvm-filter on
-is "login without lvm.conf" "$tool" login 101
-has "it reports the missing filter" "$R/out" "LVM on this host may see .*cannot read"
+fails "login without lvm.conf" "cannot add its filter: cannot read .*lvm.conf" "$tool" login 101
+is "no virtual port was created" no_vports
+printf 'devices {\n}\n' > "$lvm"
+is "login adds the filter" "$tool" login 101
+has "the filter is there" "$lvm" "$ours"
+is "logout" "$tool" logout 101
+
+# The udev rule
+rm "$R/$rule"
+fails "login without the udev rule" "udev rule .* missing or turned off" "$tool" login 101
+put $rule rule
+mkdir -p "$R/etc/udev/rules.d"
+ln -s /dev/null "$R/etc/udev/rules.d/57-pve-npiv.rules"
+fails "login if the udev rule is turned off" "udev rule .* missing or turned off" "$tool" login 101
+is "no virtual port was created" no_vports
+rm "$R/etc/udev/rules.d/57-pve-npiv.rules"
+is "login with the udev rule" "$tool" login 101
 is "logout" "$tool" logout 101
 
 # The installation

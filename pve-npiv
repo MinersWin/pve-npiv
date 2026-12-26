@@ -28,6 +28,7 @@ my $CONF_DIR = "$ROOT/etc/pve/pve-npiv";
 my $VM_DIR = "$ROOT/etc/pve/qemu-server";
 my $NODES_DIR = "$ROOT/etc/pve/nodes";
 my $LVM_CONF = "$ROOT/etc/lvm/lvm.conf";
+my $UDEV_RULE = '57-pve-npiv.rules';
 my $LINK_DIR = "$ROOT/dev/disk/by-npiv";
 my $RUN_DIR = "$ROOT/run/pve-npiv";
 my $FC_HOST = "$ROOT/sys/class/fc_host";
@@ -851,15 +852,28 @@ sub claim {
     return;
 }
 
+# Without these two, the host would use the contents of the LUNs like its own as
+# soon as it sees them
+sub check_host {
+    # Where udev looks for rules.  An empty file turns a rule off
+    my ($rule) = grep { -e || -l } map { "$ROOT$_/udev/rules.d/$UDEV_RULE" } qw(/etc /run /usr/local/lib /usr/lib);
+    die "the udev rule $UDEV_RULE is missing or turned off. Without it, this host would use the disks of the"
+        . " VMs. Install pve-npiv again\n" if !$rule || !-s $rule;
+    eval { lvm_filter(1); 1 }
+        or die "LVM on this host would use the volume groups of the VMs, because pve-npiv cannot add its filter: $@";
+    return;
+}
+
 sub login {
     my ($conf) = @_;
 
     check_unique($conf);
     my %there = map { $_->{wwpn} => 1 } own_vports($conf);
-    eval { lvm_filter(1); 1 } or complain("LVM on this host may see the volume groups of the VMs: $@" =~ s/\n\z//r);
+    my @ports = grep { !$there{ $_->{wwpn} } } @{ $conf->{ports} };
+    check_host() if @ports;
     claim($conf);
     my @errors;
-    for my $port (grep { !$there{ $_->{wwpn} } } @{ $conf->{ports} }) {
+    for my $port (@ports) {
         eval { login_port($conf, $port) };
         push @errors, $@ if $@;
     }
