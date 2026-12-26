@@ -76,6 +76,10 @@ Zone these two port names with the storage system and map LUNs to them. Many
 storage systems can only select ports that have logged in before. `pve-npiv login
 100` does this without starting the VM.
 
+Map each LUN to one VM only, unless the guests are a cluster that shares it.
+pve-npiv does not notice if two VMs have the same LUN, and they would destroy each
+other's data.
+
 Then add the LUNs to the VM and start it:
 
 ```
@@ -128,9 +132,10 @@ host uses it any more.
 ## If the LUNs change
 
 A disk of the VM is tied to the WWID of its LUN, not to the number. If the storage
-system shows another LUN with the same number later, the VM does not start. While
-the VM is running, only `rescan` notices it and reports an error. If you want the
-new LUN, remove the old disk and attach the LUN:
+system shows another LUN with the same number later, the VM does not start. A
+running VM, however, goes on and writes to the new LUN, and only a later `rescan`
+reports an error. So remove the disk before you use the number for another LUN,
+and attach the new LUN after that:
 
 ```
 pve-npiv detach 100 scsi1
