@@ -111,7 +111,7 @@ lun_count() { pve-npiv luns "$1" | grep -c '^[0-9]'; }
 both_paths() {
     pve-npiv luns "$1" > $work/luns
     cat $work/luns
-    awk -v want="$2" '/^[0-9]/ {n++; good += / 2 of 2 /} END {exit !(n == want && n == good)}' $work/luns
+    awk -v want="$2" '/^[0-9]/ {n++; good += / 2 of 2 /} END {exit !(n > 0 && n == want && n == good)}' $work/luns
 }
 # links PATTERN: all disks, partitions and multipath devices of the VMs have a
 # link in by-npiv, and no others in /dev/disk.  The filter for LVM relies on it.
