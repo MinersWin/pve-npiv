@@ -518,6 +518,21 @@ filter() {
 filter "no filter" 'devices {\n\t# global_filter = [ "a|.*|" ]\n}\n'
 filter "filter of Proxmox VE" 'devices {\n}\ndevices {\n     # added\n     global_filter=["r|/dev/zd.*|","r|/dev/rbd.*|"]\n}\n'
 filter "filter over several lines" 'devices {\n\tglobal_filter = [\n\t\t"r|/dev/zd.*|"\n\t]\n}\n'
+rm "$lvm"
+fails "LVM filter without lvm.conf" "cannot read .*lvm.conf" "$tool" lvm-filter on
+is "login without lvm.conf" "$tool" login 101
+has "it reports the missing filter" "$R/out" "LVM on this host may see .*cannot read"
+is "logout" "$tool" logout 101
+
+# The installation
+printf '#!/bin/sh\n[ "$1" != lvm-filter ]\n' > "$R/bin/pve-npiv"
+printf '#!/bin/sh\nexit 1\n' > "$R/bin/udevadm"
+cp "$R/bin/udevadm" "$R/bin/systemctl"
+chmod 755 "$R"/bin/*
+is "installation without udev and lvm.conf" sh "$src/debian/postinst" configure
+has "it reports the missing filter" "$R/out" "WARNING.*filter"
+has "it reports that udev has no rule" "$R/out" "WARNING.*udevadm control --reload"
+rm "$R/bin/udevadm" "$R/bin/pve-npiv" "$R/bin/systemctl"
 
 # names in /dev
 put sys/class/fc_host/host7/node_name 0x2000020000000001

@@ -4,8 +4,10 @@
 set -e
 
 if [ "$1" = configure ]; then
-    pve-npiv lvm-filter on
-    udevadm control --reload || true
+    pve-npiv lvm-filter on ||
+        echo "pve-npiv: WARNING: without the filter, LVM on this host sees the volume groups of the VMs" >&2
+    udevadm control --reload ||
+        echo "pve-npiv: WARNING: udev did not load the new rule. Run 'udevadm control --reload' before you start a VM" >&2
     if systemctl -q is-active multipathd.service 2>/dev/null; then
         multipathd reconfigure || true
     fi

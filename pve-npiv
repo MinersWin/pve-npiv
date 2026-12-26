@@ -847,7 +847,7 @@ sub login {
 
     check_unique($conf);
     my %there = map { $_->{wwpn} => 1 } own_vports($conf);
-    lvm_filter(1);
+    eval { lvm_filter(1); 1 } or complain("LVM on this host may see the volume groups of the VMs: $@" =~ s/\n\z//r);
     claim($conf);
     my @errors;
     for my $port (grep { !$there{ $_->{wwpn} } } @{ $conf->{ports} }) {
@@ -908,7 +908,11 @@ sub refresh {
 sub lvm_filter {
     my ($on) = @_;
 
-    my $data = read_file($LVM_CONF) // return;
+    my $data = read_file($LVM_CONF);
+    if (!defined($data)) {
+        return if !$on && $! == ENOENT;
+        die "cannot read $LVM_CONF: $!\n";
+    }
     my $new = $data;
     if ($on) {
         return if $data =~ /^\s*global_filter\s*=[^#]*?\Q$LVM_PATTERN\E/m;
