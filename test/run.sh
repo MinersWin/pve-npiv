@@ -727,6 +727,11 @@ printf 'devices {\n\tglobal_filter = [ "a|.*|" ]\n}\n' > "$lvm"
 cp "$lvm" "$R/lvm.old"
 fails "the filter cannot only have a|.*|" "global_filter has" "$tool" lvm-filter on
 is "the file stays as it is" cmp "$lvm" "$R/lvm.old"
+# A second list at the end of the file would take its place
+printf 'devices {\n\tglobal_filter = # mine\n\t\t[ "a|.*|" ]\n}\n' > "$lvm"
+cp "$lvm" "$R/lvm.old"
+fails "the filter cannot have a|.*| after a comment" "global_filter has" "$tool" lvm-filter on
+is "the file stays as it is" cmp "$lvm" "$R/lvm.old"
 fails "login, disks of VMs are accepted" "global_filter has" "$tool" login 101
 is "no virtual port was created" no_vports
 printf 'devices {\n' > "$lvm"
