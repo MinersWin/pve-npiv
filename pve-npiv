@@ -1000,7 +1000,7 @@ sub check_lvm {
 
     # "a", a separator, the regular expression, a separator.  The name has to be
     # there literally: "/dev/md*" also stands for "/dev/m".
-    my $name = qr{\^?/dev/(?:disk/by-(?:id|path|uuid|label|partuuid|partlabel)/|(?:nvme|md|mapper/[0-9])(?![*?]))};
+    my $name = qr{\^?/dev/(?:disk/by-(?:id|path|uuid|label|partuuid|partlabel)/|(?:nvme|md|mapper/[0-9])(?![*?+]))};
     for my $pattern (grep { !/^r/ && !/^a.$name[^|(]*.\z/s } @patterns) {
         die "LVM on this host could use the volume groups of the VMs, because its global_filter has \"$pattern\"."
             . ' Accept the disks of this host by their links in /dev/disk/by-id instead, for example with'

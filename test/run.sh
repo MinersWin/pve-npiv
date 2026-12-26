@@ -682,7 +682,7 @@ for i in 'a|/dev/disk/by-id/ata-|' 'a|^/dev/mapper/3600.*|' 'a#^/dev/nvme0n1p3$#
     accepts "$i" yes
 done
 for i in 'a|.*|' 'a|/dev/sd.*|' 'a|^/dev/sdb$|' 'a|/dev/sd[[:digit:]]|' 'a|/dev/mapper/.*|' 'a|/dev/mapper/mpath.*|' \
-    'a|/dev/md*|' 'a|/dev/nvme?|' 'a|^/dev/mapper/3*|' 'a|^/dev/disk/by-id/x|/dev/sd|' 'a#^/dev/disk/by-id/x|/dev/sd#' \
+    'a|/dev/md*|' 'a|/dev/md+*|' 'a|/dev/nvme?|' 'a|^/dev/mapper/3*|' 'a|^/dev/disk/by-id/x|/dev/sd|' 'a#^/dev/disk/by-id/x|/dev/sd#' \
     'a#^/dev/md(0|1)#' 'a|^/dev/disk/by-npiv/|' 'a|/dev/disk/by-i|' 'a|by-id/|' 'a|^^/dev/md|'; do
     accepts "$i" no
 done
