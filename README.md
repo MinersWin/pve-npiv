@@ -118,6 +118,7 @@ grown a LUN on the storage system, `rescan` tells the guest.
 The ports log in before the VM starts, and out after it has stopped. `login` and
 `attach` also log them in while the VM is stopped. They then stay logged in, and
 the host sees the LUNs, until the VM has run or you use `pve-npiv logout 100`.
+They are also logged out while the VM is hibernated, but not while it is paused.
 
 If something on the host still uses a LUN when the VM stops, for example a
 mounted file system, the ports stay logged in and the next start of the VM fails.
@@ -177,6 +178,21 @@ in a way that does.
 The commands of the guest then go directly to the LUN. A reservation belongs to
 one path, so this disk has only one: if the path fails, the guest gets I/O errors
 and the cluster has to move to its other node.
+
+Because of errors in QEMU 11.1, there are two things you must not do with such a
+VM. A VM that only has normal disks is not affected.
+
+- Do not hibernate it (`qm suspend 100 --todisk 1`). If the guest has registered
+  a key for reservations, the VM cannot be resumed. You then have to discard the
+  saved state with `qm set 100 --delete vmstate`, and for the guest that is like a
+  power failure. If the LUN has blocks of 4096 bytes, the guest gets I/O errors
+  after it was resumed.
+- Do not pause it, back it up, or add, remove or grow any of its disks while the
+  cluster moves to the other node. If the guest takes over a reservation at this
+  moment, QEMU can hang, and you have to end it with `qm stop 100`.
+
+There is no warning, because Proxmox VE does not run a hookscript before it pauses
+or hibernates a VM.
 
 ## The host and the contents of the LUNs
 
