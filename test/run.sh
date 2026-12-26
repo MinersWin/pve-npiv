@@ -208,10 +208,16 @@ cat > "$R/bin/multipath" <<'EOF2'
 #!/bin/sh
 echo "$*" >> "$PVE_NPIV_ROOT/multipath.log"
 EOF2
-# The real one, with the configuration in the temporary directory
+# The real one, with the configuration in the temporary directory.  Without root,
+# it would show a warning.
 cat > "$R/bin/lvmconfig" <<'EOF2'
 #!/bin/sh
-LVM_SYSTEM_DIR=$PVE_NPIV_ROOT/etc/lvm PATH=$PATH:/usr/sbin:/sbin exec lvm lvmconfig "$@"
+err=$(mktemp "$PVE_NPIV_ROOT/lvm.XXXXXX")
+LVM_SYSTEM_DIR=$PVE_NPIV_ROOT/etc/lvm PATH=$PATH:/usr/sbin:/sbin lvm lvmconfig "$@" 2> "$err"
+code=$?
+grep -v "non-root user" "$err" >&2
+rm "$err"
+exit $code
 EOF2
 chmod 755 "$R"/bin/*
 put proc/sys/kernel/hostname pve1
