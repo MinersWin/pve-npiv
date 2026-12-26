@@ -65,6 +65,11 @@ kernel_create() {
         wwpn=${req%:*} v=sys/class/fc_vports/vport-$1:0-0 h=10$1
         put sys/class/fc_host/host$h/port_name "0x$wwpn"
         put sys/class/fc_host/host$h/node_name "0x${req#*:}"
+        mkdir -p "$R/new.$1/device/host$h" "$R/${v%/*}"
+        put "new.$1/node_name" "0x${req#*:}"
+        put "new.$1/port_name" "0x$wwpn"
+        put "new.$1/vport_state" Initializing
+        mv "$R/new.$1" "$R/$v"
         r=sys/class/fc_remote_ports/rport-$h:0-1
         put $r/port_name "0x$storage"
         put $r/roles "FCP Target"
@@ -85,10 +90,7 @@ kernel_create() {
             put "dev/$disk" disk
             udev "$s/block/$disk"
         done < "$R/luns.$1"
-        mkdir -p "$R/$v/device/host$h"
-        put $v/node_name "0x${req#*:}"
         put $v/vport_state Active
-        put $v/port_name "0x$wwpn"
         ) 9> "$R/lock.$1"
     done
 }
