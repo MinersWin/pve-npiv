@@ -502,6 +502,19 @@ mkdir -p "$R/perl/PVE/QemuServer"
 echo 'package PVE::QemuServer::Monitor; sub mon_cmd { return [] } 1;' > "$R/perl/PVE/QemuServer/Monitor.pm"
 rescan() { PERL5LIB=$R/perl "$tool" rescan 100; }
 is "rescan of a running VM" rescan
+# The filter for LVM was changed since the VM has started
+scan=$R/sys/class/scsi_host/host101/scan
+mkdir -p "${scan%/*}"
+: > "$scan"
+printf 'devices { global_filter=["a|.*|"] }\n' > "$R/etc/lvm/lvm.conf"
+fails "attach to a running VM if LVM accepts its disks" "global_filter has" "$tool" attach 100
+fails "rescan of this VM" "global_filter has" rescan
+fails "login of this VM" "global_filter has" "$tool" login 100
+is "its ports stay" two_vports
+is "the host does not look for new LUNs" [ ! -s "$scan" ]
+printf 'devices {\n}\n' > "$R/etc/lvm/lvm.conf"
+is "rescan with a filter that works" rescan
+is "now the host looks for new LUNs" [ -s "$scan" ]
 touch "$R/no_active_path"
 fails "rescan if a disk has no path any more" "scsi0: .*none of its paths works" rescan
 rm "$R/no_active_path"

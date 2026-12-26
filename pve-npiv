@@ -874,7 +874,7 @@ sub login {
     check_unique($conf);
     my %there = map { $_->{wwpn} => 1 } own_vports($conf);
     my @ports = grep { !$there{ $_->{wwpn} } } @{ $conf->{ports} };
-    check_host() if @ports;
+    check_host();
     claim($conf);
     my @errors;
     for my $port (@ports) {
@@ -912,6 +912,8 @@ sub logout {
 sub refresh {
     my ($conf, $vm) = @_;
 
+    # Before anything changes, because the VM can be running
+    check_host();
     if (!vm_running($conf->{vmid})) {
         logout($conf);
     } else {
