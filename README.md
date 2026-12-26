@@ -341,7 +341,7 @@ want the connection on the host, use the iSCSI storage of Proxmox VE.
 
 - booting from a LUN and zoning,
 - that the host leaves LVM, RAID and ZFS on the LUNs alone,
-- I/O while the paths fail and come back,
+- I/O while the paths fail and come back, and while multipathd restarts,
 - persistent reservations,
 - LUNs that are added, grown, removed or exchanged while the VM runs,
 - reboot, reset and crash of a VM, and a start without all paths or LUNs,
