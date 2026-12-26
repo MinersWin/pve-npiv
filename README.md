@@ -288,7 +288,7 @@ The port names are not in the backup either. Save the file
 Proxmox VE has put the lines of the disks into the notes of the VM. `restore`
 finds the LUNs by their WWID, adds the disks with their old numbers and options,
 and deletes these lines from the notes. If a LUN is missing or a number is in use,
-it changes nothing and says why.
+it says so and leaves the disks and the notes of the VM as they are.
 
 If you want `vzdump` to save a LUN, change this option to `backup=1`. This works
 with all disks except those for persistent reservations. A restore does not write

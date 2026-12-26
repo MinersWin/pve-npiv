@@ -1379,8 +1379,8 @@ sub cmd_restore {
         }
         die "there are no disks from pve-npiv in the notes of VM $vmid\n" if !%disks;
         my @twice = map { "  $_: " . join(', ', @{ $ids{$_} }) . "\n" } grep { @{ $ids{$_} } > 1 } sort keys %ids;
-        die "nothing was changed, because the notes of VM $vmid have more than one line for these disks:\n"
-            . join('', @twice) . "Delete the lines that are out of date\n" if @twice;
+        die "the disks and the notes stay as they are, because the notes of VM $vmid have more than one line for"
+            . " these disks:\n" . join('', @twice) . "Delete the lines that are out of date\n" if @twice;
         print STDERR "pve-npiv: $_" for refresh($conf, $vm);
         check_identity($conf, $vm, san_state($conf), attached($vm));
 
@@ -1401,7 +1401,8 @@ sub cmd_restore {
             push @names, ($disk->{single} ? working_path($lun) : $lun)->{name};
             push @args, "--$slot", "/dev/disk/by-npiv/$names[-1]$disk->{options}";
         }
-        die "nothing was changed, because these disks cannot be restored:\n" . join('', @errors) if @errors;
+        die "the disks and the notes stay as they are, because these disks cannot be restored:\n"
+            . join('', @errors) if @errors;
         wait_disks($conf, $vm, @names);
         my $notes = join("\n", @notes);
         qm_set($vmid, $vm, @args, $notes =~ /\S/ ? ('--description', $notes) : ('--delete', 'description'));
