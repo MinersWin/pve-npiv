@@ -307,7 +307,8 @@ addressing method for it. With `lpfc` you need the module option for such LUNs.
 
 - `pve-npiv luns 100` shows whether the ports are logged in and which LUNs they
   see. Run `pve-npiv rescan 100` after every change of the zoning or mapping:
-  a port that the storage system has refused does not try again by itself.
+  a port that the storage system has refused does not try again by itself. It ends
+  with an error if a running VM has a disk that does not work.
 - "the switch does not support NPIV or it is disabled for this port": enable NPIV
   for the switch port of the host.
 - "storage 'local' is disabled": Proxmox VE runs pve-npiv from the directory for

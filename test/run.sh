@@ -460,6 +460,16 @@ running
 echo naa.c > "$(sdev 2)/wwid"
 fails "rescan of a running VM with another LUN" "scsi3: .*the storage system shows naa.c" "$tool" rescan 100
 is "its device stays" [ ! -e "$(sdev 2)/delete" ]
+echo naa.b > "$(sdev 2)/wwid"
+mkdir -p "$R/perl/PVE/QemuServer"
+echo 'package PVE::QemuServer::Monitor; sub mon_cmd { return [] } 1;' > "$R/perl/PVE/QemuServer/Monitor.pm"
+rescan() { PERL5LIB=$R/perl "$tool" rescan 100; }
+is "rescan of a running VM" rescan
+touch "$R/no_active_path"
+fails "rescan if a disk has no path any more" "scsi0: .*none of its paths works" rescan
+rm "$R/no_active_path"
+echo offline > "$(sdev 2)/state"
+fails "rescan if the path of a disk is down" "scsi3: .*the path is offline" rescan
 rm "$R/proc/4711/cmdline"
 printf '1 naa.a\n2 naa.c\n' > "$R/luns.1"
 is "stop" stop 100

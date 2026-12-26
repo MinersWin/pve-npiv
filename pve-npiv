@@ -1327,6 +1327,7 @@ sub cmd_rescan {
         my @errors = refresh($conf, $vm);
         if (eval { check_identity($conf, $vm, san_state($conf), attached($vm)); 1 }) {
             grow_disks($conf, $vm);
+            push @errors, $@ if vm_running($vmid) && !eval { wait_disks($conf, $vm, attached($vm)); 1 };
         } else {
             push @errors, $@;
         }
