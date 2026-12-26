@@ -647,6 +647,8 @@ filter "filter of Proxmox VE" 'devices {\n}\ndevices {\n     # added\n     globa
     '"r|/dev/zd.*|" "r|/dev/rbd.*|"'
 filter "filter over several lines" 'devices {\n\tglobal_filter = [\n\t\t"r|/dev/zd.*|"\n\t]\n}\n' '"r|/dev/zd.*|"'
 filter "everything in one line" 'devices { filter=["r|/dev/a|"] global_filter=["r|^/dev/zd|"] }\n' '"r|^/dev/zd|"'
+filter "the same entry in another filter" "devices {\\n\\tfilter = [ $ours, \"r|^/dev/zd|\" ]\\n\\tglobal_filter = [ \"r|^/dev/zd|\" ]\\n}\\n" \
+    '"r|^/dev/zd|"'
 filter "one pattern without a list" 'devices { global_filter="r|^/dev/zd|" }\n' '"r|^/dev/zd|"'
 filter "with the section in the name" 'devices/global_filter=["r|^/dev/zd|"]\n' '"r|^/dev/zd|"'
 filter "more than one filter" 'devices { global_filter=["r|/dev/a|"] }\ndevices {\n\tglobal_filter=["r|/dev/b|"]\n}\n' '"r|/dev/b|"'
@@ -675,6 +677,17 @@ printf 'devices {\n\tglobal_filter = [ %s, "r|^/dev/zd|" ]\n}\n' "$ours" > "$R/e
 is "LVM filter, ours in lvmlocal.conf" "$tool" lvm-filter on
 is "the file stays as it is" cmp "$lvm" "$R/lvm.old"
 rm "$R/etc/lvm/lvmlocal.conf"
+# lvm.conf can be a link
+printf 'devices {\n}\n' > "$R/lvm.real"
+cp "$R/lvm.real" "$R/lvm.old"
+ln -sf "$R/lvm.real" "$lvm"
+is "LVM filter, lvm.conf is a link" "$tool" lvm-filter on
+is "LVM uses the filter" [ "$(patterns)" = "$ours" ]
+is "it is still a link" [ -L "$lvm" ]
+is "remove the filter" "$tool" lvm-filter off
+is "it is removed from the file behind the link" cmp "$R/lvm.real" "$R/lvm.old"
+is "it is still a link" [ -L "$lvm" ]
+rm "$lvm"
 # Patterns that accept disks of the host
 accepts() {
     printf 'devices {\n\tglobal_filter = [ "%s", "r|.*|" ]\n}\n' "$1" > "$lvm"

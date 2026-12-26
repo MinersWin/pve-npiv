@@ -13,6 +13,7 @@
 use strict;
 use warnings;
 
+use Cwd ();
 use Digest::SHA qw(sha1_hex sha256_hex);
 use Errno qw(EBUSY ENOENT);
 use Fcntl qw(:DEFAULT :flock);
@@ -953,7 +954,7 @@ sub lvm_filter {
 
     my $new = $data;
     $new =~ s/^\Q$LVM_BEGIN\E\ndevices \{\n\tglobal_filter=\[ "\Q$LVM_PATTERN\E" \]\n\}\n//m;
-    $new =~ s/ "\Q$LVM_PATTERN\E", //g;
+    $new =~ s/^([^#\n]*\bglobal_filter\s*=\s*\[) "\Q$LVM_PATTERN\E", /$1/gm;
     if ($on) {
         # The last one counts.  A single pattern does not need to be a list
         my $last = qr/\A.*^[^#\n]*\bglobal_filter\s*=\s*/ms;
@@ -963,10 +964,12 @@ sub lvm_filter {
             $new .= "$LVM_BEGIN\ndevices {\n\tglobal_filter=[ \"$LVM_PATTERN\" ]\n}\n";
         }
     }
-    my $mode = (stat($LVM_CONF))[2] & oct(7777);
     my $write = sub {
-        write_file($LVM_CONF, $_[0]);
-        chmod($mode, $LVM_CONF);
+        # It can be a link to a file somewhere else
+        my $file = Cwd::abs_path($LVM_CONF);
+        my $mode = (stat($file))[2] & oct(7777);
+        write_file($file, $_[0]);
+        chmod($mode, $file);
     };
     if ($new ne $data) {
         info("Adding the disks of virtual machines to global_filter in $LVM_CONF") if $on;
