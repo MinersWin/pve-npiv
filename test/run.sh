@@ -169,6 +169,12 @@ case "$1 $2" in
     ;;
 "remove map")
     [ -e busy ] || rm -rf "sys/block/$dm" "$link"
+    # Now it is done with another disk
+    if [ -e late_map ] && [ "$3" != "$(cat late_map)" ]; then
+        map=$(cat late_map)
+        rm late_map
+        "$0" add map "$map"
+    fi
     ;;
 "show maps")
     for uuid in sys/block/dm-*/dm/uuid; do
@@ -279,6 +285,10 @@ is "the ports stay if the host uses the disk" two_vports
 rm "$R/busy"
 is "stop" stop 100
 is "the stop logs out" no_vports
+is "start" start 100
+echo "npiv-$wwnn-naa.b" > "$R/late_map"
+is "stop while multipathd is not done with a new disk" stop 100
+is "no multipath devices are left" no_maps
 is "unknown phase" "$tool" 100 some-phase
 
 fails "live migration" "live migration is not possible" env PVE_MIGRATED_FROM=pve2 "$tool" 100 pre-start

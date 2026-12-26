@@ -471,11 +471,6 @@ sub delete_vport {
     my ($vport) = @_;
 
     my $dir = "$FC_VPORT/$vport->{name}";
-    for my $path (port_paths($vport)) {
-        # Tools like multipath open a disk for a moment when it changes
-        wait_until(10, sub { !in_use($path) })
-            or die "/dev/$path->{disk} is in use on this host, see 'lsblk' and 'fuser -v /dev/$path->{disk}'\n";
-    }
     # The driver may refuse this while the port is logging in
     my $done = wait_until($LOGOUT_TIMEOUT, sub {
         return 1 if !-e $dir;
@@ -861,8 +856,16 @@ sub logout {
     my ($conf) = @_;
 
     my @vports = own_vports($conf);
-    my %maps = vm_maps($conf);
-    remove_map($conf, $_) for sort keys %maps;
+    my $used;
+    wait_until(10, sub {
+        # Every time, because multipathd may only now be done with a new disk
+        my %maps = vm_maps($conf);
+        remove_map($conf, $_) for sort keys %maps;
+        # Tools like multipath open a disk for a moment when it changes
+        ($used) = map { $_->{disk} } grep { in_use($_) } map { port_paths($_) } @vports;
+        return !%maps && !$used;
+    });
+    die "/dev/$used is in use on this host, see 'lsblk' and 'fuser -v /dev/$used'\n" if $used;
     delete_vport($_) for @vports;
     if (($conf->{node} // '') eq nodename()) {
         delete $conf->{node};
