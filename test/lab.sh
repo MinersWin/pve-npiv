@@ -5,11 +5,14 @@
 #
 #   lab.sh GUEST.raw         run all stages
 #   lab.sh GUEST.raw STAGE...    setup zoning boot host paths reservations
-#                                change lifecycle copies remove
+#                                identity change lifecycle copies others remove
 #
 # GUEST.raw is the disk image of a Linux with qemu-guest-agent, sg3-utils and
-# lsblk that boots with a BIOS from the first disk.  The VMs 901 to 903 belong
-# to this test and are deleted.
+# lsblk that boots with a BIOS from the first disk.
+#
+# This creates the VMs 901, 902 and 903 and DELETES them.  It does not start if
+# there is a VM or a container with one of these numbers that this script has
+# not created.
 #
 # Copyright (c) 2026 Moritz Mantel
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -20,6 +23,8 @@ san() { "$here/san.sh" "$@"; }
 work=/var/tmp/pve-npiv-lab
 log=$work/out
 A=901 B=902 C=903
+# In the notes of the VMs.  The script does not touch VMs without this.
+mark='pve-npiv lab test'
 d=/dev/disk/by-npiv
 via="--via 200002fc00000000 --via 200002fc00000002"
 count=0 failed=0
@@ -37,6 +42,31 @@ check() {
     fi
 }
 not() { ! "$@"; }
+result() {
+    echo "1..$count"
+    [ $failed -eq 0 ] || { echo "# $failed of $count tests failed"; exit 1; }
+}
+# The same as check, but the test ends here if it fails
+must() {
+    local before=$failed
+    check "$@"
+    [ $failed -eq "$before" ] && return
+    echo "# cannot go on without this"
+    clean
+    result
+}
+exists() { ls /etc/pve/nodes/*/{qemu-server,lxc}/"$1".conf 2> /dev/null; }
+ours() { grep -qx "#$mark" /etc/pve/qemu-server/"$1".conf 2> /dev/null; }
+# Delete the VMs of this test
+clean() {
+    local vm
+    for vm in $A $B $C; do
+        ours $vm || continue
+        qm stop $vm
+        [ ! -e /etc/pve/pve-npiv/$vm.conf ] || pve-npiv remove $vm
+        qm destroy $vm
+    done > $log 2>&1
+}
 # refused PATTERN COMMAND...: the command fails with this message
 refused() {
     local pattern=$1
@@ -64,12 +94,16 @@ unmap() { san unmap a "$(wwn "$1" port0)" "$2"; san unmap b "$(wwn "$1" port1)" 
 link() { san switch "$1" port 1 "$2"; }
 vports() { grep -l "$(wwn "$1" wwnn)" /sys/class/fc_vports/*/node_name; }
 maps() { grep -l "$(wwn "$1" wwnn)" /sys/block/dm-*/dm/uuid; }
-# sizes of the disks in the guest, in MiB
-disks() { guest "$1" "lsblk -dbno NAME,TYPE,SIZE | awk '\$2 == \"disk\" {printf \"%s \", \$3 / 1048576}'"; }
+# sizes of the disks in the guest in MiB, the smallest first
+disks() { guest "$1" "lsblk -dbno TYPE,SIZE | awk '\$1 == \"disk\" {print \$2 / 1048576}' | sort -n | xargs"; }
 is() { echo "$1"; [ "${1% }" = "$2" ]; }
 
 setup() {
     [ -e /sys/class/net/fc0 ] || san up
+    clean
+    san switch a zone default permit > /dev/null
+    san switch a zone delete lab$A > /dev/null 2>&1
+    san switch a zone delete lab$B > /dev/null 2>&1
     cp --sparse=always "$image" $work/boot-a.raw
     cp --sparse=always "$image" $work/boot-b.raw
     truncate -s 200M $work/grow.raw
@@ -79,13 +113,17 @@ setup() {
     san disk data-b 128
     san disk vg 64
     san disk shared 32
+    san disk other 32
+    san disk raid 48
+    san disk pool 96
+    san disk plain 40 -
     san disk grow $work/grow.raw
     local vm
     for vm in $A $B; do
-        qm create $vm --name lab$vm --memory 512 --agent 1 --scsihw virtio-scsi-single --ostype l26 \
-            --serial0 socket --vga serial0 > /dev/null
+        must "create VM $vm" qm create $vm --name lab$vm --memory 512 --agent 1 --scsihw virtio-scsi-single \
+            --ostype l26 --serial0 socket --vga serial0 --description "$mark"
         # shellcheck disable=SC2086
-        check "add ports to VM $vm" pve-npiv add $vm $via
+        must "add ports to VM $vm" pve-npiv add $vm $via
     done
     check "attach without LUNs is refused" refused "does not show any LUN" pve-npiv attach $A
     map $A 0 boot-a
@@ -93,8 +131,8 @@ setup() {
     map $A 2 vg
     map $B 0 boot-b
     map $B 1 data-b
-    check "attach all LUNs" pve-npiv attach $A
-    check "attach LUNs by number" pve-npiv attach $B 0 1
+    must "attach all LUNs" pve-npiv attach $A
+    must "attach LUNs by number" pve-npiv attach $B 0 1
     qm set $A --boot order=scsi0 > /dev/null
     qm set $B --boot order=scsi0 > /dev/null
 }
@@ -117,37 +155,78 @@ boot() {
     check "VM $A boots from its LUN" up $A
     check "VM $B boots from its LUN" up $B
     local size=$(($(stat -c %s "$image") / 1048576))
-    check "VM $A sees its LUNs and no others" is "$(disks $A)" "$size 256 64"
-    check "VM $B sees its LUNs and no others" is "$(disks $B)" "$size 128"
+    check "VM $A sees its LUNs and no others" is "$(disks $A)" "64 256 $size"
+    check "VM $B sees its LUNs and no others" is "$(disks $B)" "128 $size"
     check "both VMs use the same port of the host" is "$(cat /sys/class/fc_vports/*/symbolic_name)" "$(
         printf 'VM %s port%s on %s\n' $A 0 "$(hostname)" $B 0 "$(hostname)" $A 1 "$(hostname)" $B 1 "$(hostname)")"
     check "the port of the host does not see the LUNs" not sh -c \
         'readlink -f /sys/block/sd* | grep /rport- | grep -v /vport-'
 }
 
+no_links() {
+    ! find /dev/disk -type l -not -path "*/by-npiv/*" -printf "%p %l\n" | grep -w "sd[a-z]*[0-9]*\|dm-[0-9]*"
+}
+# host_disk LUN: a multipath device for a LUN of VM A that is not attached
+host_disk() {
+    local id
+    id=$(pve-npiv luns $A | awk -v lun="$1" '$1 == lun {print $4}')
+    multipathd add map "npiv-$(wwn $A wwnn)-$id" > /dev/null
+    sleep 1
+    echo "$d/$(wwn $A wwnn)-$id"
+}
 # The host does not touch the contents of the LUNs
 host() {
-    local vg id
+    local vg id raid pool
     id=$(qm config $A | sed -n 's!^scsi2: \([^,]*\),.*!\1!p')
     qm shutdown $A > /dev/null
+    map $A 3 raid
+    map $A 4 pool
     pve-npiv login $A > /dev/null
     multipathd add map "npiv-${id##*/}" > /dev/null
     sleep 1
     vg='devices { global_filter = [ "a|.*|" ] }'
+    # From an earlier run
+    vgremove --config "$vg" -qff labvg > $log 2>&1
     vgcreate --config "$vg" labvg "$id" > /dev/null
     lvcreate --config "$vg" -an -Zn -n lv -l 100%FREE labvg > /dev/null
     check "the volume group of the VM can be found without the filter" vgs --config "$vg" labvg
     check "the host does not see the volume group of the VM" not vgs labvg
     pvs -a > $log
     check "the host does not see its disk" not grep npiv $log
+
+    # RAID and ZFS, with signatures on LUNs that are not attached
+    raid=$(host_disk 3) pool=$(host_disk 4)
+    if command -v mdadm > /dev/null; then
+        mdadm --create /dev/md/lab --run --level=1 --raid-devices=2 --metadata=1.2 "$raid" missing > $log 2>&1
+        mdadm --stop /dev/md/lab > $log 2>&1
+        check "there is a RAID on a LUN" mdadm --examine "$raid"
+    fi
+    truncate -s 96M $work/pool.raw
+    zpool create -f labpool $work/pool.raw
+    zpool export labpool
+    dd if=$work/pool.raw of="$pool" bs=1M oflag=direct status=none
+    check "there is a ZFS pool on a LUN" zdb -l "$pool"
     pve-npiv logout $A
+    pve-npiv login $A > /dev/null
+    raid=$(host_disk 3) pool=$(host_disk 4)
+    sleep 3
+    check "the host does not start the RAID" not grep "^md" /proc/mdstat
+    check "the host does not import the pool" not zpool list labpool
+    # What Proxmox VE does if a storage of the type "zfspool" is not there
+    zpool import -d /dev/disk/by-id -a -o cachefile=none > $log 2>&1
+    check "a storage of the type zfspool does not import it either" not zpool list labpool
+    check "no other links to these LUNs" no_links
+    pve-npiv logout $A
+    multipath -w "npiv-${raid##*/}" > /dev/null
+    multipath -w "npiv-${pool##*/}" > /dev/null
+    unmap $A 3
+    unmap $A 4
     check "start VM $A" qm start $A
     check "VM $A is up" up $A
     udevadm settle
     vgchange -ay > /dev/null 2>&1
-    check "the volume of the VM is not active on the host" not ls /dev/labvg /dev/mapper/labvg-lv
-    check "no other links to the disks of the VMs" not sh -c \
-        'find /dev/disk -type l -not -path "*/by-npiv/*" -printf "%p %l\n" | grep -w "sd[a-z]*[0-9]*\|dm-[0-9]*"'
+    check "the volume of the VM is not active on the host" not ls /dev/mapper/labvg-lv
+    check "no other links to the disks of the VMs" no_links
     check "no partitions of multipath devices" not sh -c 'dmsetup ls | grep -- "-part"'
 }
 
@@ -169,19 +248,29 @@ while [ ! -e /run/stop ]; do
     sleep 0.05
 done
 '
+# The Fibre Channel target of Linux, our storage system, can hang if a link goes
+# down while it waits for the data of a write.  So pause the VMs for this moment:
+# QEMU finishes their writes first.  The next commands still go to the path that
+# is gone.
+link_down() {
+    local vm
+    for vm in $A $B; do qm suspend $vm; done
+    link "$1" disable
+    for vm in $A $B; do qm resume $vm; done
+}
 paths() {
     guest $A "echo '$(echo "$load" | base64 -w 0)' | base64 -d > /run/load.sh; dmesg -C
         systemd-run -q --unit load bash /run/load.sh"
     sleep 3
-    link a disable
+    link_down a
     sleep 12
     check "fabric a is down" sh -c "pve-npiv luns $A | grep '1 of 2'"
     link a enable
     sleep 12
     check "fabric a is back" sh -c "! pve-npiv luns $A | grep '1 of 2'"
-    link b disable
+    link_down b
     sleep 12
-    link a disable
+    link_down a
     sleep 8
     link a enable
     link b enable
@@ -215,6 +304,32 @@ reservations() {
     unmap $B 5
 }
 
+# The storage system shows another LUN with the number of an attached one
+identity() {
+    map $A 5 shared
+    check "attach a LUN with one path" pve-npiv attach $A --reservations 5
+    unmap $A 5
+    map $A 5 other
+    check "rescan notices another LUN in its place" refused "scsi3: .* the storage system shows" pve-npiv rescan $A
+    check "the VM still runs" qm agent $A ping
+    qm shutdown $A > /dev/null
+    check "the start with another LUN is refused" refused "scsi3: .* the storage system shows" qm start $A
+    check "the ports are logged out after that" not vports $A
+    check "attach is refused, too" refused "scsi3: .* the storage system shows" pve-npiv attach $A
+    check "detach the old LUN" pve-npiv detach $A scsi3
+    check "attach the new one" pve-npiv attach $A --reservations 5
+    check "start VM $A" qm start $A
+    check "VM $A is up" up $A
+    check "detach the LUN" pve-npiv detach $A 5
+    unmap $A 5
+
+    map $A 6 plain
+    check "a LUN without a WWID is refused" refused "does not report a WWID for LUN 6" pve-npiv attach $A 6
+    check "it is ignored if all LUNs are attached" pve-npiv attach $A
+    check "it is not in the configuration" not grep "lun-6\|_none" /etc/pve/qemu-server/$A.conf
+    unmap $A 6
+}
+
 # size MIB: change the size of the LUN "grow"
 size() {
     truncate -s "$1M" $work/grow.raw
@@ -242,6 +357,7 @@ change() {
 }
 
 lifecycle() {
+    local disk
     check "qm reboot" qm reboot $A
     check "VM $A is up" up $A
     guest $A "echo b > /proc/sysrq-trigger" > /dev/null 2>&1
@@ -261,19 +377,30 @@ lifecycle() {
     check "the ports are logged out" not vports $A
     check "no multipath devices are left" not maps $A
     unmap $A 1
-    check "a start without one of the LUNs is refused" refused "these LUNs are missing" \
+    check "a start without one of the LUNs is refused" refused "scsi1: .*: missing" \
         env PVE_NPIV_TIME_SCALE=0.2 qm start $A
     check "the ports are logged out after that" not vports $A
     map $A 1 data-a
     check "start with leftovers" sh -c "pve-npiv login $A && qm start $A"
+
+    # Something on the host uses the disk when the VM stops
+    disk=$(qm config $A | sed -n 's!^scsi1: \([^,]*\),.*!\1!p')
+    echo "0 2048 linear $disk 0" | dmsetup create labhold
+    qm stop $A > $log 2>&1
+    sleep 1
+    check "the ports stay while the host uses a disk" vports $A
+    check "the next start is refused" refused "still in use on this host" qm start $A
+    dmsetup remove labhold
+    check "start when it is free" qm start $A
 }
 
 copies() {
     local disk
     disk=$(qm config $B | sed -n 's/^scsi1: //p')
     check "clone is refused" refused "" qm clone $B $C
-    check "backup" vzdump $B --dumpdir $work --mode snapshot
-    check "restore as another VM" qmrestore $work/vzdump-qemu-$B-*.vma $C
+    rm -f $work/vzdump-qemu-*
+    must "backup" vzdump $B --dumpdir $work --mode snapshot
+    must "restore as another VM" qmrestore $work/vzdump-qemu-$B-*.vma $C
     check "the copy has no LUNs" not grep "^scsi.*npiv" /etc/pve/qemu-server/$C.conf
     qm set $C --scsi1 "$disk" > /dev/null
     check "it does not start with a LUN of VM $B" refused "not the Fibre Channel port" qm start $C
@@ -284,13 +411,58 @@ copies() {
     qm destroy $C
 }
 
+# lun_0 PORTNAME: the directory of LUN 0 behind a virtual port in sysfs
+lun_0() { ls -d "$(dirname "$(grep -l "$1" /sys/class/fc_vports/*/port_name)")"/device/host*/rport-*/target*/*:0; }
+# Virtual ports from somebody else on the same adapter
+others() {
+    local host other name=2001020000000099 node=2000020000000099 port lun
+    host=$(dirname "$(grep -l 0x200002fc00000002 /sys/class/fc_host/*/port_name)")
+    port=$(wwn $A port1)
+    san map b $name 0 other
+    echo $name:$node > "$host/vport_create"
+    sleep 5
+    udevadm settle
+    lun=$(lun_0 $name)
+    check "another virtual port sees its LUN" sh -c "ls '$lun/block' | grep sd"
+    check "its disk has no name for a VM" not sh -c "ls $d/path | grep $name"
+    if [ ! -e /etc/udev/rules.d/59-vfc-npiv.rules ]; then
+        check "its disk has its normal links" not no_links
+    fi
+
+    # In the wrong fabric, where it does not see the LUNs of the VM.  The host
+    # would use them like its own, because the port is not from pve-npiv.
+    other=$(dirname "$(grep -l 0x200002fc00000000 /sys/class/fc_host/*/port_name)")
+    qm shutdown $A > /dev/null
+    echo "$port:$(wwn $A wwnn)" > "$other/vport_create"
+    sleep 1
+    check "login with a port from somebody else is refused" refused "has not created it" pve-npiv login $A
+    check "logout is refused, too" refused "has not created it" pve-npiv logout $A
+    check "the port is still there" grep "$port" /sys/class/fc_vports/*/port_name
+    echo "$port:$(wwn $A wwnn)" > "$other/vport_delete"
+    echo $name:$node > "$host/vport_delete"
+
+    # A host that does not probe new SCSI devices by itself
+    echo 0 > /sys/bus/scsi/drivers_autoprobe
+    echo $name:$node > "$host/vport_create"
+    sleep 5
+    lun=$(lun_0 $name)
+    check "the other port sees its LUN without automatic probing" cat "$lun/wwid"
+    check "this LUN has no disk" not ls "$lun/block"
+    check "VM $A starts" qm start $A
+    check "VM $A is up" up $A
+    check "its LUNs have all paths" sh -c "pve-npiv luns $A | grep -c '2 of 2' | grep 3"
+    echo 1 > /sys/bus/scsi/drivers_autoprobe
+    echo $name:$node > "$host/vport_delete"
+    san unmap b $name 0
+}
+
 remove() {
     local vm
     check "remove is refused while the VM runs" refused "is running" pve-npiv remove $B
     for vm in $A $B; do
         qm stop $vm
         check "remove the ports of VM $vm" pve-npiv remove $vm
-        check "no disks are left in VM $vm" not grep "npiv" /etc/pve/qemu-server/$vm.conf
+        check "no disks are left in VM $vm" not grep "by-npiv\|^hookscript" /etc/pve/qemu-server/$vm.conf
         qm destroy $vm
     done
     check "no virtual ports are left" not ls /sys/class/fc_vports/*/port_name
@@ -307,10 +479,19 @@ fi
 image=$1
 shift
 mkdir -p $work
-[ $# -gt 0 ] || set -- setup zoning boot host paths reservations change lifecycle copies remove
+[ $# -gt 0 ] || set -- setup zoning boot host paths reservations identity change lifecycle copies others remove
+for vm in $A $B $C; do
+    if [ -n "$(exists $vm)" ] && ! ours $vm; then
+        echo "$vm exists and is not from this test. It needs the numbers $A, $B and $C and deletes them" >&2
+        exit 2
+    fi
+done
 for stage in "$@"; do
     echo "# $stage"
+    if [ "$stage" != setup ] && { ! ours $A || ! ours $B; }; then
+        echo "the VMs $A and $B are missing, start with the stage 'setup'" >&2
+        exit 2
+    fi
     $stage
 done
-echo "1..$count"
-[ $failed -eq 0 ] || { echo "# $failed of $count tests failed"; exit 1; }
+result

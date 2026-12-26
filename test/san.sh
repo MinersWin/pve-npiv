@@ -6,7 +6,9 @@
 #   san.sh up [IF-A IF-B]         start both fabrics. Another host can be
 #                                 connected to these network interfaces
 #   san.sh join IF-A IF-B         on the other host: connect it to the fabrics
-#   san.sh disk NAME MB|FILE      create a LUN from memory or a file
+#   san.sh disk NAME MB|FILE [-]  create a LUN from memory or a file, if there
+#                                 is none with this name. With a "-", it has no
+#                                 serial number and does not report a WWID
 #   san.sh map FABRIC WWPN LUN NAME   show a LUN to a port name, a or b
 #   san.sh unmap FABRIC WWPN LUN
 #   san.sh switch FABRIC COMMAND...   send a command to the switch
@@ -69,6 +71,7 @@ join)
     fcoe "$2" "$3"
     ;;
 disk)
+    ! ls -d $core/*/"$2" > /dev/null 2>&1 || exit 0
     if [ -e "$3" ]; then
         dir=$core/fileio_0/$2
         mkdir -p "$dir"
@@ -80,7 +83,7 @@ disk)
     fi
     echo 1 > "$dir/enable"
     # The WWID of the LUN is made from the hexadecimal digits in this
-    echo "$2" | md5sum | cut -c 1-32 > "$dir/wwn/vpd_unit_serial"
+    [ $# -gt 3 ] || echo "$2" | md5sum | cut -c 1-32 > "$dir/wwn/vpd_unit_serial"
     ;;
 map)
     t=$(tpg "$2")
