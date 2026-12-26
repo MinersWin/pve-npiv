@@ -112,6 +112,20 @@ both_paths() {
     cat $work/luns
     awk '/^[0-9]/ {n++; good += / 2 of 2 /} END {exit !(n && n == good)}' $work/luns
 }
+# links PATTERN: all disks, partitions and multipath devices of the VMs have a
+# link in by-npiv, and no others in /dev/disk.  The filter for LVM relies on it.
+links() {
+    local dev name all=
+    for dev in /sys/class/block/*; do
+        readlink -f "$dev" | grep -q "/vport-.*/rport-" || grep -qs "^mpath-npiv-" "$dev/dm/uuid" || continue
+        for name in $(udevadm info -q symlink "$dev" | tr ' ' '\n' | grep "^disk/" || echo none); do
+            echo "${dev##*/} $name"
+            [ "${name#disk/by-npiv/}" != "$name" ] || return
+            all="$all $name"
+        done
+    done
+    grep -q "$1" <<< "$all"
+}
 # detach_later LUN BYTES: Proxmox VE cannot remove it from the running VM
 detach_later() {
     qm set $A --hotplug network,usb > /dev/null
@@ -153,6 +167,9 @@ setup() {
     map $A 2 vg
     map $B 0 boot-b
     map $B 1 data-b
+    pve-npiv rescan $A > /dev/null
+    udevadm settle
+    check "the disks and partitions of VM $A only have links in by-npiv" links "_part1"
     must "attach all LUNs" pve-npiv attach $A
     must "attach LUNs by number" pve-npiv attach $B 0 1
     qm set $A --boot order=scsi0 > /dev/null
@@ -181,6 +198,7 @@ boot() {
     check "VM $B sees its LUNs and no others" is "$(disks $B)" "128 $size"
     check "both VMs use the same port of the host" is "$(cat /sys/class/fc_vports/*/symbolic_name)" "$(
         printf 'VM %s port%s on %s\n' $A 0 "$(hostname)" $B 0 "$(hostname)" $A 1 "$(hostname)" $B 1 "$(hostname)")"
+    check "the multipath devices only have links in by-npiv" links "by-npiv/$(wwn $A wwnn)-"
     check "the port of the host does not see the LUNs" without "/host[0-9]*/rport-" sh -c \
         "readlink -f /sys/block/sd* | sed 's!/vport-.*!!'"
 }

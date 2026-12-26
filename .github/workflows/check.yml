@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: apt-get update
-      - run: apt-get install -y --no-install-recommends make perl udev shellcheck libperl-critic-perl
+      - run: apt-get install -y --no-install-recommends make perl udev lvm2 shellcheck libperl-critic-perl
       - run: make lint
       - run: make check
       - run: make deb

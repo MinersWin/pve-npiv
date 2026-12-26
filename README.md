@@ -212,15 +212,22 @@ ports do not log in without them. For the LUNs of the VMs,
 
 - there are no links in `/dev/disk`, except in `by-npiv`, and the host does not
   search for partitions,
-- LVM does not see the volume groups. The installation adds two entries to
-  `global_filter` in `/etc/lvm/lvm.conf` for this. They have no effect if the
-  filter also accepts the disks by another name, for example with `a|.*|` or
-  `a|/dev/sd.*|`. The ports do not log in then. Accept the disks of the host by
-  their links in `/dev/disk/by-id` instead, the disks of the VMs have none there.
-  With `user_friendly_names` in `multipath.conf`, this also applies to
-  `a|/dev/mapper/.*|`,
+- LVM does not see the volume groups. The installation adds an entry to
+  `global_filter` in `/etc/lvm/lvm.conf` for this,
 - Linux software RAID does not start by itself,
 - Proxmox VE does not find ZFS pools when it activates a storage.
+
+If your `global_filter` accepts disks, each of these entries must begin with a name
+that the disks of the VMs never have, and must not contain another `|` or a `(`.
+Otherwise the ports do not log in. Use the links in `/dev/disk/by-id`, for example
+`a|^/dev/disk/by-id/ata-.*|`. `by-path`, `by-uuid`, `by-label`, `by-partuuid` and
+`by-partlabel` are also allowed, and so are names that begin with `/dev/nvme`,
+`/dev/md`, or `/dev/mapper/` and a digit. Entries like `a|.*|`, `a|/dev/sd.*|` or
+`a|/dev/mapper/.*|` are not.
+
+If you have turned on `use_devicesfile` in `lvm.conf`, LVM only uses the devices in
+that file and ignores the filter. If this host has used a LUN itself, remove it from
+the file with `lvm lvmdevices --deldev /dev/sdX` before you give it to a VM.
 
 This does not stop you from doing it by hand: `zpool import` and `mdadm
 --assemble --scan` search all disks, and the LUNs are in the list of disks of the
