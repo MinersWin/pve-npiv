@@ -206,11 +206,10 @@ cat > "$R/bin/multipath" <<'EOF2'
 #!/bin/sh
 echo "$*" >> "$PVE_NPIV_ROOT/multipath.log"
 EOF2
-# The real one, with the configuration in the temporary directory.  Without root,
-# it would show a warning.
+# The real one, with the configuration in the temporary directory
 cat > "$R/bin/lvmconfig" <<'EOF2'
 #!/bin/sh
-LVM_SYSTEM_DIR=$PVE_NPIV_ROOT/etc/lvm PATH=$PATH:/usr/sbin:/sbin exec lvm lvmconfig "$@" 2> /dev/null
+LVM_SYSTEM_DIR=$PVE_NPIV_ROOT/etc/lvm PATH=$PATH:/usr/sbin:/sbin exec lvm lvmconfig "$@"
 EOF2
 chmod 755 "$R"/bin/*
 put proc/sys/kernel/hostname pve1
@@ -663,6 +662,15 @@ cannot_add "a comment inside of the filter" 'devices {\n\tglobal_filter = # mine
 cannot_add "filter in lvmlocal.conf" 'devices {\n}\n' 'devices {\n\tglobal_filter = [ "r|^/dev/zd|" ]\n}\n'
 fails "login, filter in lvmlocal.conf" "Put it at the beginning of the list yourself" "$tool" login 101
 is "no virtual port was created" no_vports
+# The same if the file has the entry already
+printf 'devices {\n}\n' > "$lvm"
+mv "$R/etc/lvm/lvmlocal.conf" "$R/lvmlocal"
+is "LVM filter before there is lvmlocal.conf" "$tool" lvm-filter on
+is "there is no message of LVM" lacks "not found" "$R/out"
+cp "$lvm" "$R/lvm.old"
+mv "$R/lvmlocal" "$R/etc/lvm/lvmlocal.conf"
+fails "LVM filter after that" "Put it at the beginning of the list yourself" "$tool" lvm-filter on
+is "the file stays as it is" cmp "$lvm" "$R/lvm.old"
 printf 'devices {\n\tglobal_filter = [ %s, "r|^/dev/zd|" ]\n}\n' "$ours" > "$R/etc/lvm/lvmlocal.conf"
 is "LVM filter, ours in lvmlocal.conf" "$tool" lvm-filter on
 is "the file stays as it is" cmp "$lvm" "$R/lvm.old"
@@ -686,10 +694,16 @@ for i in 'a|.*|' 'a|/dev/sd.*|' 'a|^/dev/sdb$|' 'a|/dev/sd[[:digit:]]|' 'a|/dev/
     'a#^/dev/md(0|1)#' 'a|^/dev/disk/by-npiv/|' 'a|/dev/disk/by-i|' 'a|by-id/|' 'a|^^/dev/md|'; do
     accepts "$i" no
 done
+# LVM has the same entry if there is no filter
+printf 'devices {\n\tglobal_filter = [ "a|.*|" ]\n}\n' > "$lvm"
+cp "$lvm" "$R/lvm.old"
+fails "the filter cannot only have a|.*|" "global_filter has" "$tool" lvm-filter on
+is "the file stays as it is" cmp "$lvm" "$R/lvm.old"
 fails "login, disks of VMs are accepted" "global_filter has" "$tool" login 101
 is "no virtual port was created" no_vports
 printf 'devices {\n' > "$lvm"
 fails "LVM filter, error in lvm.conf" "cannot read the configuration of LVM" "$tool" lvm-filter on
+has "LVM says where it is" "$R/out" "Parse error"
 rm "$lvm"
 fails "LVM filter without lvm.conf" "cannot read .*lvm.conf" "$tool" lvm-filter on
 fails "login without lvm.conf" "cannot read .*lvm.conf" "$tool" login 101

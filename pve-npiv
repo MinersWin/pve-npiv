@@ -948,7 +948,8 @@ sub lvm_filter {
         die "cannot read $LVM_CONF: $!\n";
     }
     my @old = $on ? lvm_patterns() : ();
-    return check_lvm(@old) if grep { $_ eq $LVM_PATTERN } @old;
+    check_lvm(@old);
+    return if grep { $_ eq $LVM_PATTERN } @old;
 
     my $new = $data;
     $new =~ s/^\Q$LVM_BEGIN\E\ndevices \{\n\tglobal_filter=\[ "\Q$LVM_PATTERN\E" \]\n\}\n//m;
@@ -961,35 +962,38 @@ sub lvm_filter {
             $new =~ s/\n*\z/\n/;
             $new .= "$LVM_BEGIN\ndevices {\n\tglobal_filter=[ \"$LVM_PATTERN\" ]\n}\n";
         }
-        info("Adding the disks of virtual machines to global_filter in $LVM_CONF");
     }
-    return if $new eq $data;
     my $mode = (stat($LVM_CONF))[2] & oct(7777);
     my $write = sub {
         write_file($LVM_CONF, $_[0]);
         chmod($mode, $LVM_CONF);
     };
-    $write->($new);
+    if ($new ne $data) {
+        info("Adding the disks of virtual machines to global_filter in $LVM_CONF") if $on;
+        $write->($new);
+    }
     return if !$on;
 
-    # Nothing else must have changed.  Without a filter, LVM shows "a|.*|".
+    # Also if the file has the entry already: another list can take its place.
+    # Nothing else must have changed.
     my @new = eval { lvm_patterns() };
-    my $list = join("\n", @new);
-    if ($list ne join("\n", $LVM_PATTERN, @old) && !($list eq $LVM_PATTERN && "@old" eq 'a|.*|')) {
-        $write->($data);
+    if (join("\n", @new) ne join("\n", $LVM_PATTERN, @old)) {
+        $write->($data) if $new ne $data;
         die "cannot add \"$LVM_PATTERN\" to global_filter in $LVM_CONF. Put it at the beginning of the list yourself."
             . " The list can also be in lvmlocal.conf. 'lvmconfig devices/global_filter' shows the one that LVM uses\n";
     }
-    check_lvm(@new);
     return;
 }
 
-# The global_filter that LVM uses
+# The global_filter in the configuration of LVM, or nothing if there is none
 sub lvm_patterns {
-    open(my $fh, '-|', 'lvmconfig', '--type', 'full', 'devices/global_filter') or die "cannot run lvmconfig: $!\n";
+    # With the name of the setting, lvmconfig would fail if there is none
+    open(my $fh, '-|', 'lvmconfig', '--type', 'current') or die "cannot run lvmconfig: $!\n";
     my $out = join('', <$fh>);
     close($fh) or die "lvmconfig cannot read the configuration of LVM\n";
-    return map { s/\\([\\"])/$1/gr } $out =~ /"((?:[^"\\]|\\.)*)"/g;
+    my $string = qr/"(?:[^"\\]|\\.)*"/s;
+    my ($list) = $out =~ /^devices \{\n(?:\t.*\n)*?\tglobal_filter=((?:$string|[^"\n])*)/m;
+    return map { s/\A"|"\z//gr =~ s/\\([\\"])/$1/gr } ($list // '') =~ /$string/g;
 }
 
 # LVM uses a device if the filter accepts one of its names.  So only allow names
