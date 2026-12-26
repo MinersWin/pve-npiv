@@ -5,7 +5,8 @@
 #
 #   lab.sh GUEST.raw         run all stages
 #   lab.sh GUEST.raw STAGE...    setup zoning boot host paths reservations
-#                                identity change lifecycle copies others remove
+#                                identity change lifecycle copies restore
+#                                others remove
 #
 # GUEST.raw is the disk image of a Linux with qemu-guest-agent, sg3-utils and
 # lsblk that boots with a BIOS from the first disk.
@@ -431,6 +432,55 @@ copies() {
     qm destroy $C
 }
 
+# VM B is lost, and the host does not know its LUNs.  Restore it from the backup.
+lost() {
+    qm stop $B
+    qm destroy $B
+    sed -i "/npiv-$(wwn $B wwnn)/d" /etc/multipath/wwids
+    must "restore VM $B" qmrestore $work/vzdump-qemu-$B-*.vma $B
+    check "the disks are not in the configuration" without "^scsi[0-9]" cat /etc/pve/qemu-server/$B.conf
+}
+# The disks of VM B, without the port names
+disks_of() { sed -n 's/by-npiv\/\(path\/\)\{0,1\}[^,]*-naa/\1naa/; /^scsi[0-9]\|^boot/p' /etc/pve/qemu-server/$B.conf; }
+restore() {
+    local disk before
+    map $B 5 shared
+    map $B 6 other
+    check "attach a LUN with reservations to VM $B" pve-npiv attach $B --reservations 5
+    qm shutdown $B > /dev/null
+    pve-npiv login $B > /dev/null
+    disk=$(qm config $B | sed -n 's/^scsi0: //p')
+    qm set $B --delete scsi0 > /dev/null
+    qm set $B --scsi4 "$disk,discard=on" --boot order=scsi4 > /dev/null
+    before=$(disks_of)
+    rm -f $work/vzdump-qemu-*
+    must "backup" vzdump $B --dumpdir $work
+
+    lost
+    check "restore the disks" pve-npiv restore $B
+    check "they are the same as before" is "$(disks_of)" "$before"
+    check "start VM $B" qm start $B
+    check "VM $B is up" up $B
+
+    lost
+    rm /etc/pve/pve-npiv/$B.conf
+    # shellcheck disable=SC2086
+    must "add new ports" pve-npiv add $B $via
+    san switch a zone add lab$B "$(wwn $B port0)"
+    map $B 0 boot-b
+    map $B 1 data-b
+    check "restore without one of the LUNs is refused" refused "scsi2: .*does not show this LUN" pve-npiv restore $B
+    check "nothing has changed" without "^scsi[0-9]" cat /etc/pve/qemu-server/$B.conf
+    map $B 5 shared
+    check "restore the disks with new port names" pve-npiv restore $B
+    check "they are the same as before" is "$(disks_of)" "$before"
+    check "the notes are the same as before" is "$(grep '^#' /etc/pve/qemu-server/$B.conf)" "#$mark"
+    check "start VM $B" qm start $B
+    check "VM $B is up" up $B
+    check "detach the LUN" pve-npiv detach $B 5
+    unmap $B 5
+}
+
 # lun_0 PORTNAME: the directory of LUN 0 behind a virtual port in sysfs
 lun_0() { ls -d "$(dirname "$(grep -l "$1" /sys/class/fc_vports/*/port_name)")"/device/host*/rport-*/target*/*:0; }
 # Virtual ports from somebody else on the same adapter
@@ -499,7 +549,7 @@ fi
 image=$1
 shift
 mkdir -p $work
-[ $# -gt 0 ] || set -- setup zoning boot host paths reservations identity change lifecycle copies others remove
+[ $# -gt 0 ] || set -- setup zoning boot host paths reservations identity change lifecycle copies restore others remove
 for vm in $A $B $C; do
     if [ -n "$(exists $vm)" ] && ! ours $vm; then
         echo "$vm exists and is not from this test. It needs the numbers $A, $B and $C and deletes them" >&2

@@ -76,6 +76,8 @@ usage: pve-npiv COMMAND
                               reservations, but only one path to the LUN
   detach VMID LUN...          remove LUNs from the VM. LUN is the number, the
                               WWID or the disk in the VM (scsi1)
+  restore VMID                add the disks again that are in the notes of the VM
+                              after you have restored it from a backup
   rescan VMID                 look for new LUNs, new sizes and new paths
   remove VMID                 remove the disks and the virtual ports from a VM
 
@@ -330,10 +332,11 @@ sub load_vm {
         die "VM $vmid is on node $node, run this command there\n" if $node;
         die "there is no VM $vmid\n";
     }
-    my $vm = { disks => {}, used => {}, digest => sha1_hex($data) };
+    my $vm = { disks => {}, used => {}, notes => [], digest => sha1_hex($data) };
     my $section = '';
     for my $line (split(/\n/, $data)) {
         $section = $1 if $line =~ /^\[(.*)\]\s*$/;
+        push @{ $vm->{notes} }, $1 =~ s/%([0-9A-F]{2})/chr(hex($1))/gier if !$section && $line =~ /^#(.*)/;
         next if $section !~ /^(PENDING|)$/i || $line !~ /^(\w+):\s*(.*?)\s*$/;
         my ($key, $val) = ($1, $2);
         $vm->{used}->{$key} = 1;
@@ -1357,6 +1360,56 @@ sub cmd_detach {
     return;
 }
 
+# Proxmox VE does not write disks with backup=0 to a backup.  In the restored VM,
+# their lines are in the notes.  The names of the disks can have changed, because
+# the VM may have new port names, but not the WWID at the end.
+sub cmd_restore {
+    my ($vmid) = @_;
+
+    with_lock($vmid, sub {
+        my $vm = load_vm($vmid);
+        my $conf = need_conf($vmid);
+        check_foreign($vmid, $vm, $conf);
+        my $port = '[0-9a-f]{16}-';
+        my (%disks, @notes);
+        for my $line (@{ $vm->{notes} }) {
+            my ($slot, $place, $id, $options) = $line =~ m!^((?:scsi|virtio|sata|ide)\d+):[ ]/dev/disk/by-npiv/
+                (path/$port$port(?:lun-\d+-)|$port)([\w.-]+)(.*)!x;
+            if ($slot) {
+                $disks{$slot} = { single => scalar($place =~ /^path/), id => $id, options => $options };
+            } else {
+                push @notes, $line;
+            }
+        }
+        die "there are no disks from pve-npiv in the notes of VM $vmid\n" if !%disks;
+        print STDERR "pve-npiv: $_" for refresh($conf, $vm);
+        check_identity($conf, $vm, san_state($conf), attached($vm));
+
+        my (%slots, @errors, @names, @args);
+        push @{ $slots{ $disks{$_}->{id} } }, $_ for sort keys %disks;
+        my %luns = map { $_->{id} => $_ } all_luns($conf);
+        for my $slot (sort keys %disks) {
+            my $disk = $disks{$slot};
+            my $lun = $luns{ $disk->{id} };
+            my $there = $lun && slot_of($vm, $lun);
+            my $error = !$lun ? 'the storage system does not show this LUN to the VM'
+                : $there ? "this LUN is attached as $there"
+                : $vm->{used}->{$slot} ? "the VM has another disk $slot"
+                : @{ $slots{ $disk->{id} } } > 1 ? 'the notes have this LUN more than once'
+                : '';
+            push @errors, "  $slot: $disk->{id}: $error\n" if $error;
+            next if $error;
+            push @names, ($disk->{single} ? working_path($lun) : $lun)->{name};
+            push @args, "--$slot", "/dev/disk/by-npiv/$names[-1]$disk->{options}";
+        }
+        die "nothing was changed, because these disks cannot be restored:\n" . join('', @errors) if @errors;
+        wait_disks($conf, $vm, @names);
+        my $notes = join("\n", @notes);
+        qm_set($vmid, $vm, @args, $notes =~ /\S/ ? ('--description', $notes) : ('--delete', 'description'));
+    });
+    return;
+}
+
 # Tell a running VM about the new size of its disks
 sub grow_disks {
     my ($conf, $vm) = @_;
@@ -1458,6 +1511,7 @@ my %commands = (
     luns => [\&cmd_luns, 1, 1],
     attach => [\&cmd_attach, 1],
     detach => [\&cmd_detach, 2],
+    restore => [\&cmd_restore, 1, 1],
     rescan => [\&cmd_rescan, 1, 1],
     remove => [\&cmd_remove, 1, 1],
 );

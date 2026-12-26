@@ -139,7 +139,16 @@ while [ $# -gt 0 ]; do
             printf '\n[PENDING]\ndelete: %s\n' "$2" >> "$conf"
             set -- "$1" ""
         fi
-        for key in $(echo "$2" | tr , ' '); do sed -i "/^$key:/d" "$conf"; done
+        for key in $(echo "$2" | tr , ' '); do
+            [ "$key" = description ] && key='#.*' || key="$key:"
+            sed -i "/^$key/d" "$conf"
+        done
+        ;;
+    --description)
+        log="$log $1"
+        sed -i '/^#/d' "$conf"
+        echo "$2" | sed 's/%/%25/g; s/:/%3A/g; s/^/#/' | cat - "$conf" > "$conf.new"
+        mv "$conf.new" "$conf"
         ;;
     --*)
         log="$log $1 $2"
@@ -569,6 +578,43 @@ rm "$R/edit"
 is "the change is kept" grep "^# edited" "$R/$vmdir/100.conf"
 is "logout" "$tool" logout 100
 put $vmdir/100.conf "$disks"
+
+# The disks are in the notes after a restore
+notes="#my notes%3A 100%25
+#scsi0%3A $d/$wwnn-naa.a,backup=0,discard=on,shared=1,size=1G
+#scsi4: $single,backup=0,scsiblock=1,shared=1
+#- the end"
+put $vmdir/100.conf "$notes
+boot: order=scsi4"
+is "restore" "$tool" restore 100
+has "the disk has its number and its options" "$R/$vmdir/100.conf" \
+    "^scsi0: $d/$wwnn-naa.a,backup=0,discard=on,shared=1,size=1G$"
+has "so has the disk with one path" "$R/$vmdir/100.conf" "^scsi4: $single,backup=0,scsiblock=1,shared=1$"
+is "the other notes stay" [ "$(grep '^#' "$R/$vmdir/100.conf")" = "#my notes%3A 100%25
+#- the end" ]
+is "start of the restored VM" start 100
+is "stop" stop 100
+fails "restore again" "no disks from pve-npiv in the notes" "$tool" restore 100
+old=2000020000000009
+put $vmdir/100.conf "$(echo "$notes" | sed "s/$wwnn/$old/; s/$p0/2001020000000009/; /notes\|end/d")"
+is "restore with new port names" "$tool" restore 100
+has "the disk has the new name" "$R/$vmdir/100.conf" "^scsi0: $d/$wwnn-naa.a,backup=0,discard=on,"
+has "so has the disk with one path" "$R/$vmdir/100.conf" "^scsi4: $single,backup=0,scsiblock=1,shared=1$"
+is "there are no notes any more" lacks "^#" "$R/$vmdir/100.conf"
+# restore_fails TEXT PATTERN LINE: with this line in addition to the notes
+restore_fails() {
+    put $vmdir/100.conf "$notes
+$3"
+    cp "$R/$vmdir/100.conf" "$R/saved"
+    fails "$1" "$2" "$tool" restore 100
+    is "nothing was changed" cmp "$R/$vmdir/100.conf" "$R/saved"
+}
+restore_fails "restore if a LUN is missing" "scsi5: naa.c: the storage system does not show" "#scsi5: $d/$old-naa.c,backup=0"
+restore_fails "restore if the number is in use" "scsi4: naa.b: the VM has another disk scsi4" "scsi4: local:1"
+restore_fails "restore if the LUN is attached" "scsi0: naa.a: this LUN is attached as scsi7" "scsi7: $d/$wwnn-naa.a,backup=0"
+restore_fails "restore of the same LUN twice" "scsi6: naa.a: the notes have this LUN more than once" "#scsi6: $d/$old-naa.a"
+put $vmdir/100.conf "$disks"
+is "logout" "$tool" logout 100
 
 is "remove" "$tool" remove 100
 has "remove deletes the disks" "$R/qm.log" "^set 100 --delete scsi0,scsi3,hookscript$"

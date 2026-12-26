@@ -111,6 +111,7 @@ The disks can have the usual options of Proxmox VE, for example `discard=on`.
 | `pve-npiv luns VMID` | show the LUNs, their paths and disks |
 | `pve-npiv attach VMID [--reservations] [LUN]...` | add all LUNs to the VM, or some of them. `--reservations` is for [persistent reservations](#persistent-reservations) |
 | `pve-npiv detach VMID LUN...` | remove LUNs from the VM |
+| `pve-npiv restore VMID` | add the disks again after you have restored the VM from a [backup](#backups-snapshots-and-copies) |
 | `pve-npiv rescan VMID` | look for new LUNs, new sizes and new paths |
 | `pve-npiv remove VMID` | remove the ports and their disks from the VM |
 
@@ -271,31 +272,14 @@ The port names are not in the backup either. Save the file
 
 1. Restore the backup with the same VMID.
 2. If `/etc/pve/pve-npiv/100.conf` is gone, copy it back, without the line that
-   begins with `node:`.
-3. Log the ports in with `pve-npiv login 100`. Otherwise Proxmox VE says that the
-   disks do not exist.
-4. Proxmox VE has moved the lines of the disks from the configuration to the notes
-   of the VM. Add each disk again with its line, so that it keeps its number and
-   its options. For the line `scsi0: /dev/disk/by-npiv/...,backup=0,shared=1`:
+   begins with `node:`. If you have no copy, `pve-npiv add 100` creates new port
+   names, and you have to change the zoning and the LUN mapping.
+3. Run `pve-npiv restore 100` and start the VM.
 
-   ```
-   qm set 100 --scsi0 '/dev/disk/by-npiv/...,backup=0,shared=1'
-   ```
-
-5. Delete these lines from the notes and start the VM.
-
-Without a copy of `100.conf`, `pve-npiv add 100` creates new port names, and you
-have to change the zoning and the LUN mapping. The old lines are of no use then,
-because the names of the disks contain the old port names. But each name ends with
-the WWID of its LUN, and `pve-npiv luns 100` shows which number the LUN has now.
-Attach the LUNs one after the other in the old order, for example with `pve-npiv
-attach 100 5`. If the old name begins with `/dev/disk/by-npiv/path/`, the disk was
-for persistent reservations and needs `--reservations` again. Then set options
-like `discard=on` again.
-
-`pve-npiv attach 100` without a number is not enough if the VM did not have all of
-the LUNs, or if some were for persistent reservations: it adds all LUNs as normal
-disks.
+Proxmox VE has put the lines of the disks into the notes of the VM. `restore`
+finds the LUNs by their WWID, adds the disks with their old numbers and options,
+and deletes these lines from the notes. If a LUN is missing or a number is in use,
+it changes nothing and says why.
 
 If you want `vzdump` to save a LUN, change this option to `backup=1`. This works
 with all disks except those for persistent reservations. A restore does not write
@@ -378,7 +362,7 @@ want the connection on the host, use the iSCSI storage of Proxmox VE.
 - persistent reservations,
 - LUNs that are added, grown, removed or exchanged while the VM runs,
 - reboot, reset and crash of a VM, and a start without all paths or LUNs,
-- backup, and copies of a VM,
+- backup, restore and copies of a VM,
 - other virtual ports on the same adapter, and the removal.
 
 It does not cover clusters: no migration and no high availability.
