@@ -108,18 +108,20 @@ sub read_file {
     return $data;
 }
 
+# With the result of stat, the file gets this owner, group and mode
 sub write_file {
-    my ($path, $data) = @_;
+    my ($path, $data, @stat) = @_;
 
     # The cluster file system replaces files atomically with a rename
-    open(my $fh, '>', "$path.tmp.$$") or die "cannot write $path: $!\n";
+    my $tmp = "$path.tmp.$$";
+    open(my $fh, '>', $tmp) or die "cannot write $path: $!\n";
     print $fh $data;
-    if (!close($fh)) {
+    if (!close($fh) || @stat && !(chown(@stat[4, 5], $tmp) && chmod($stat[2] & oct(7777), $tmp))) {
         my $err = $!;
-        unlink "$path.tmp.$$";
+        unlink $tmp;
         die "cannot write $path: $err\n";
     }
-    rename("$path.tmp.$$", $path) or die "cannot write $path: $!\n";
+    rename($tmp, $path) or die "cannot write $path: $!\n";
     return;
 }
 
@@ -969,9 +971,7 @@ sub lvm_filter {
     my $write = sub {
         # It can be a link to a file somewhere else
         my $file = Cwd::abs_path($LVM_CONF);
-        my $mode = (stat($file))[2] & oct(7777);
-        write_file($file, $_[0]);
-        chmod($mode, $file);
+        write_file($file, $_[0], stat($file));
     };
     if ($new ne $data) {
         info("Adding the disks of virtual machines to global_filter in $LVM_CONF") if $on;

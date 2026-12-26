@@ -695,10 +695,15 @@ rm "$R/etc/lvm/lvmlocal.conf"
 # lvm.conf can be a link
 printf 'devices {\n}\n' > "$R/lvm.real"
 cp "$R/lvm.real" "$R/lvm.old"
+chmod 640 "$R/lvm.real"
+# Only root can give a file to somebody else
+[ "$(id -u)" -ne 0 ] || chown 12:34 "$R/lvm.real"
+owner=$(stat -c '%u:%g %a' "$R/lvm.real")
 ln -sf "$R/lvm.real" "$lvm"
 is "LVM filter, lvm.conf is a link" "$tool" lvm-filter on
 is "LVM uses the filter" [ "$(patterns)" = "$ours" ]
 is "it is still a link" [ -L "$lvm" ]
+is "the file has the same owner, group and mode" [ "$(stat -c '%u:%g %a' "$R/lvm.real")" = "$owner" ]
 is "remove the filter" "$tool" lvm-filter off
 is "it is removed from the file behind the link" cmp "$R/lvm.real" "$R/lvm.old"
 is "it is still a link" [ -L "$lvm" ]
