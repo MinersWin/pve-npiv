@@ -184,7 +184,8 @@ put proc/sys/kernel/hostname pve1
 put rport_state Online
 mkdir -p "$R/udev"
 printf 'devices {\n}\n' | { mkdir -p "$R/etc/lvm"; cat > "$R/etc/lvm/lvm.conf"; }
-put etc/pve/.members '{"nodelist":{"pve1":{"online":1,"ip":"192.0.2.1"},"pve2":{"online":0,"ip":"192.0.2.2"}}}'
+members() { put etc/pve/.members "{\"nodelist\":{\"pve1\":{\"online\":1},\"pve2\":{\"online\":$1,\"ip\":\"192.0.2.2\"}}}"; }
+members 0
 vmdir=etc/pve/nodes/pve1/qemu-server
 mkdir -p "$R/$vmdir"
 ln -s nodes/pve1/qemu-server "$R/etc/pve/qemu-server"
@@ -297,11 +298,62 @@ has "luns shows what is missing" "$R/out" "naa.a *- *missing *scsi0$"
 printf '1 naa.a\n2 naa.b\n' > "$R/luns.1"
 cp "$R/luns.1" "$R/luns.2"
 
-# the node that had the ports is offline
-echo "node: pve2" >> "$conf/100.conf"
-is "start after a failure of the other node" start 100
+# The ports were logged in on another node
+there() { sed -i '/^node:/d' "$conf/100.conf"; echo "node: pve2" >> "$conf/100.conf"; }
+is_there() { grep -x "node: pve2" "$conf/100.conf" && no_vports; }
+there
+fails "start while the other node is offline" "takeover 100" start 100
+cp "$conf/100.conf" "$R/saved"
+fails "remove while the other node is offline" "takeover 100" "$tool" remove 100
+cp "$R/saved" "$conf/100.conf"
+put $vmdir/100.conf "$disks"
+is "the ports stay with the other node" is_there
+rm "$R/etc/pve/.members"
+fails "start without the list of the nodes" "cannot read .*members" start 100
+fails "takeover without the list of the nodes" "cannot read .*members" "$tool" takeover 100
+put etc/pve/.members '{"nodelist":'
+fails "start with a broken list of the nodes" "no list of the nodes" start 100
+put etc/pve/.members '{"nodename":"pve1"}'
+touch "$R/etc/pve/corosync.conf"
+fails "start without a connection to the cluster" "no list of the nodes" start 100
+put etc/pve/.members '{"nodelist":{"pve1":{"online":1}}}'
+fails "start if the other node is unknown" "not in this cluster" start 100
+is "the ports stay with the other node" is_there
+members 1
+fails "takeover while the other node is online" "pve2 is online" "$tool" takeover 100
+printf '#!/bin/sh\necho "$*" >> "$PVE_NPIV_ROOT/ssh.log"\nexit 1\n' > "$R/bin/ssh"
+chmod 755 "$R/bin/ssh"
+fails "start if the logout on the other node fails" "may still be logged in on node pve2" start 100
+has "the other node is asked for it" "$R/ssh.log" "root@192.0.2.2 pve-npiv logout 100$"
+sed -i 's/exit 1/exit 0/' "$R/bin/ssh"
+is "start after the logout on the other node" start 100
 has "the node has changed" "$conf/100.conf" "^node: pve1$"
 is "stop" stop 100
+members 0
+there
+is "takeover" "$tool" takeover 100
+is "start after the takeover" start 100
+is "stop" stop 100
+
+# High availability: the node was fenced if it had an active watchdog
+ha() { printf 'vm: 1000\n\tstate started\n\nvm: 100\n\tgroup x\n\tstate %s\n\nct: 5\n' "$1" > "$R/etc/pve/ha/resources.cfg"; }
+lrm() { put etc/pve/nodes/pve2/lrm_status "{\"state\":\"$1\",\"mode\":\"active\",\"timestamp\":$(($(date +%s) - $2))}"; }
+mkdir -p "$R/etc/pve/ha"
+there
+ha started
+fails "start by HA without a status of the other node" "takeover 100" start 100
+lrm wait_for_agent_lock 600
+fails "start by HA if the other node had no watchdog" "takeover 100" start 100
+lrm active 20
+fails "start by HA before the watchdog has expired" "takeover 100" start 100
+lrm active 130
+ha ignored
+fails "start of a VM that HA ignores" "takeover 100" start 100
+is "the ports stay with the other node" is_there
+ha started
+is "start by HA after the other node was fenced" start 100
+is "stop" stop 100
+rm "$R/etc/pve/ha/resources.cfg"
 
 # a restored copy, and a copied configuration
 put $vmdir/103.conf "scsi0: $d/$wwnn-naa.a,backup=0,shared=1"

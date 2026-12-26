@@ -47,6 +47,7 @@ my $MAX_SCSI = 30;
 my $LOGIN_TIMEOUT = 15;
 my $LUN_TIMEOUT = 30;
 my $LOGOUT_TIMEOUT = 60;
+my $FENCE_TIME = 90;             # the watchdog resets a node after 60 seconds
 my $MAX_ID = 100;                # what fits into the UUID of a multipath device
 # The tests do not wait that long
 my $TIME_SCALE = $ENV{PVE_NPIV_TIME_SCALE} // 1;
@@ -62,6 +63,9 @@ usage: pve-npiv COMMAND
                               adapter, or the name of a fabric
   login VMID                  create the virtual ports without starting the VM
   logout VMID                 remove the virtual ports of a stopped VM
+  takeover VMID               confirm that the node where the ports were logged
+                              in is switched off, so that the VM can use them on
+                              this node
   luns VMID                   show the LUNs of a VM
   attach VMID [--reservations] [LUN]...
                               add LUNs to the VM as SCSI disks, all if none is
@@ -773,10 +777,38 @@ sub settle {
 
 # Login and logout of a VM.  The caller has the lock.
 
+# What the cluster knows about a node, or nothing if it does not know the node
+sub cluster_node {
+    my ($name) = @_;
+
+    require JSON::PP;
+    my $file = "$ROOT/etc/pve/.members";
+    my $data = read_file($file) // die "cannot read $file: $!\n";
+    my $members = eval { JSON::PP::decode_json($data) };
+    # Without a cluster there is no list
+    die "$file has no list of the nodes, is the cluster file system running?\n"
+        if ref($members) ne 'HASH' || (!$members->{nodelist} && -e "$ROOT/etc/pve/corosync.conf");
+    my $node = $members->{nodelist}->{$name};
+    return $node && defined($node->{online}) ? $node : undef;
+}
+
+# Has the HA stack started this VM here after the other node has failed?  It
+# waits until the watchdog has reset the node.  The watchdog is only active
+# while the node has HA services, which its last status shows.
+sub fenced {
+    my ($vmid, $node) = @_;
+
+    my ($service) = (read_file("$ROOT/etc/pve/ha/resources.cfg") // '') =~ /^vm:[ \t]*$vmid[ \t]*\n((?:[ \t]+\S.*\n?)*)/m;
+    return 0 if !defined($service) || $service =~ /^\s*state\s+ignored/m;
+    my $lrm = eval { JSON::PP::decode_json(read_file("$NODES_DIR/$node/lrm_status")) };
+    return $lrm && ($lrm->{state} // '') eq 'active' && time() - ($lrm->{timestamp} // time()) > $FENCE_TIME;
+}
+
 # Remember where the ports are logged in, and make sure that it is nowhere
 # else.  Proxmox VE starts a VM only on the node that has its configuration.
 # Still, a port may have been left behind on another node by a start that
-# failed before the VM was moved.
+# failed before the VM was moved, or the configuration was moved by hand while
+# the VM is still running on a node that has only lost its network.
 sub claim {
     my ($conf) = @_;
 
@@ -785,10 +817,10 @@ sub claim {
     return if $there && $there eq $here;
 
     if ($there) {
-        require JSON::PP;
-        my $members = eval { JSON::PP::decode_json(read_file("$ROOT/etc/pve/.members") // '{}') } // {};
-        my $node = $members->{nodelist}->{$there};
-        if ($node && $node->{online}) {
+        my $node = cluster_node($there);
+        my $takeover = "If you are sure that it is switched off, run 'pve-npiv takeover $conf->{vmid}'\n";
+        die "the ports were logged in on node $there, which is not in this cluster. $takeover" if !$node;
+        if ($node->{online}) {
             info("The ports are still logged in on node $there, logging them out there");
             my @ssh = ('ssh', '-e', 'none', '-o', 'BatchMode=yes', '-o', "HostKeyAlias=$there");
             my $known = "$NODES_DIR/$there/ssh_known_hosts";
@@ -796,8 +828,11 @@ sub claim {
             system(@ssh, "root\@$node->{ip}", 'pve-npiv', 'logout', $conf->{vmid}) == 0
                 or die "the ports may still be logged in on node $there, run"
                 . " 'pve-npiv logout $conf->{vmid}' there\n";
+        } elsif (fenced($conf->{vmid}, $there)) {
+            info("The ports were logged in on node $there, which has failed and was reset by its watchdog");
         } else {
-            complain("the ports were logged in on node $there, which is offline");
+            die "the ports were logged in on node $there, which is offline, but the VM may still be running"
+                . " there. $takeover";
         }
     }
     $conf->{node} = $here;
@@ -1100,6 +1135,26 @@ sub cmd_logout {
     return;
 }
 
+sub cmd_takeover {
+    my ($vmid) = @_;
+
+    with_lock($vmid, sub {
+        load_vm($vmid) if vm_node($vmid);
+        my $conf = need_conf($vmid);
+        my $there = $conf->{node};
+        if (!$there || $there eq nodename()) {
+            info("The ports of VM $vmid are not logged in on another node");
+            return;
+        }
+        my $node = cluster_node($there);
+        die "node $there is online. Run 'pve-npiv logout $vmid' there, or switch it off\n" if $node && $node->{online};
+        delete $conf->{node};
+        save_conf($conf);
+        info("VM $vmid can use its ports on this node now");
+    });
+    return;
+}
+
 # Find LUNs by number, WWID or the disk in the VM
 sub select_luns {
     my ($luns, @args) = @_;
@@ -1244,6 +1299,7 @@ sub cmd_remove {
         my $conf = need_conf($vmid);
         my $vm = {};
         $vm = load_vm($vmid) if vm_node($vmid);
+        claim($conf) if $conf->{node};
         if (%$vm) {
             die "VM $vmid is running\n" if vm_running($vmid);
             my @delete = sort keys %{ $vm->{disks} };
@@ -1291,6 +1347,7 @@ my %commands = (
     add => [\&cmd_add, 1],
     login => [\&cmd_login, 1, 1],
     logout => [\&cmd_logout, 1, 1],
+    takeover => [\&cmd_takeover, 1, 1],
     luns => [\&cmd_luns, 1, 1],
     attach => [\&cmd_attach, 1],
     detach => [\&cmd_detach, 2],
