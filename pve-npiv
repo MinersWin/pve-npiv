@@ -13,7 +13,7 @@
 use strict;
 use warnings;
 
-use Digest::SHA qw(sha256_hex);
+use Digest::SHA qw(sha1_hex sha256_hex);
 use Errno qw(EBUSY ENOENT);
 use Fcntl qw(:DEFAULT :flock);
 use File::Path qw(make_path);
@@ -328,7 +328,7 @@ sub load_vm {
         die "VM $vmid is on node $node, run this command there\n" if $node;
         die "there is no VM $vmid\n";
     }
-    my $vm = { disks => {}, used => {} };
+    my $vm = { disks => {}, used => {}, digest => sha1_hex($data) };
     my $section = '';
     for my $line (split(/\n/, $data)) {
         $section = $1 if $line =~ /^\[(.*)\]\s*$/;
@@ -366,10 +366,12 @@ sub check_foreign {
         . " and give it ports of its own with 'pve-npiv add'\n";
 }
 
-sub qm {
-    my (@args) = @_;
+# Change the configuration of the VM, but only if it is still the one that
+# load_vm has read
+sub qm_set {
+    my ($vmid, $vm, @args) = @_;
 
-    system('qm', @args) == 0 or die "'qm $args[0]' failed\n";
+    system('qm', 'set', $vmid, '--digest', $vm->{digest}, @args) == 0 or die "'qm set' failed\n";
     return;
 }
 
@@ -1021,6 +1023,13 @@ sub cmd_add {
         die $usage if $arg ne '--via' || !@args;
         push @via, shift @args;
     }
+    with_lock($vmid, sub { add_ports($vmid, @via) });
+    return;
+}
+
+sub add_ports {
+    my ($vmid, @via) = @_;
+
     my $vm = load_vm($vmid);
     die "VM $vmid already has virtual ports, see $CONF_DIR/$vmid.conf\n" if -e "$CONF_DIR/$vmid.conf";
     check_foreign($vmid, $vm, undef);
@@ -1053,7 +1062,7 @@ sub cmd_add {
 
     my $manual;
     if (!$vm->{hookscript}) {
-        eval { qm('set', $vmid, '--hookscript', $HOOKSCRIPT) };
+        eval { qm_set($vmid, $vm, '--hookscript', $HOOKSCRIPT) };
         if (my $err = $@) {
             unlink "$CONF_DIR/$vmid.conf";
             die $err;
@@ -1114,8 +1123,8 @@ sub cmd_luns {
 sub cmd_login {
     my ($vmid) = @_;
 
-    my $vm = load_vm($vmid);
     with_lock($vmid, sub {
+        my $vm = load_vm($vmid);
         my $conf = need_conf($vmid);
         my @errors = login($conf);
         settle($conf);
@@ -1190,8 +1199,8 @@ sub cmd_attach {
     my $single = @numbers < @args;
     die $usage if grep { /^--/ } @numbers;
 
-    my $vm = load_vm($vmid);
     with_lock($vmid, sub {
+        my $vm = load_vm($vmid);
         my $conf = need_conf($vmid);
         check_foreign($vmid, $vm, $conf);
         print STDERR "pve-npiv: $_" for refresh($conf, $vm);
@@ -1220,7 +1229,7 @@ sub cmd_attach {
         my @names = map { $_->{name} } $single ? map { working_path($_) } @luns : @luns;
         wait_disks($conf, $vm, @names);
         my $options = $single ? $PATH_OPTIONS : $DISK_OPTIONS;
-        qm('set', $vmid, map { ('--scsi' . shift(@free), "/dev/disk/by-npiv/$_,$options") } @names);
+        qm_set($vmid, $vm, map { ('--scsi' . shift(@free), "/dev/disk/by-npiv/$_,$options") } @names);
         complain("the VM uses the SCSI controller '" . ($vm->{scsihw} // 'lsi') . "'. virtio-scsi-single is the"
             . ' better choice for these disks if the guest has a driver for it')
             if ($vm->{scsihw} // 'lsi') !~ /^virtio/;
@@ -1231,8 +1240,8 @@ sub cmd_attach {
 sub cmd_detach {
     my ($vmid, @args) = @_;
 
-    my $vm = load_vm($vmid);
     with_lock($vmid, sub {
+        my $vm = load_vm($vmid);
         my $conf = need_conf($vmid);
         # The storage may not show the LUN any more
         my %number = map { (slot_of($vm, $_) // '') => $_->{lun} } all_luns($conf);
@@ -1241,7 +1250,7 @@ sub cmd_detach {
             { slot => $_, name => $name, id => $name =~ s!^(?:path/.*?-lun-\d+|[0-9a-f]{16})-!!r, lun => $number{$_} // '' }
         } sort keys %{ $vm->{disks} };
         my @chosen = select_luns(\@luns, @args);
-        qm('set', $vmid, '--delete', join(',', map { $_->{slot} } @chosen));
+        qm_set($vmid, $vm, '--delete', join(',', map { $_->{slot} } @chosen));
         for my $lun (@chosen) {
             forget_map($lun->{name});
             next if eval { remove_map($conf, $lun->{name}); 1 };
@@ -1277,8 +1286,8 @@ sub grow_disks {
 sub cmd_rescan {
     my ($vmid) = @_;
 
-    my $vm = load_vm($vmid);
     with_lock($vmid, sub {
+        my $vm = load_vm($vmid);
         my $conf = need_conf($vmid);
         my @errors = refresh($conf, $vm);
         if (eval { check_identity($conf, $vm, san_state($conf), attached($vm)); 1 }) {
@@ -1304,7 +1313,7 @@ sub cmd_remove {
             die "VM $vmid is running\n" if vm_running($vmid);
             my @delete = sort keys %{ $vm->{disks} };
             push @delete, 'hookscript' if ($vm->{hookscript} // '') eq $HOOKSCRIPT;
-            qm('set', $vmid, '--delete', join(',', @delete)) if @delete;
+            qm_set($vmid, $vm, '--delete', join(',', @delete)) if @delete;
         }
         logout($conf);
         forget_map($_->{name}) for values %{ $vm->{disks} // {} };

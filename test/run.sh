@@ -119,15 +119,20 @@ start() { "$tool" "$1" pre-start; }
 stop() { "$tool" "$1" post-stop; }
 
 mkdir -p "$R/bin"
-# Changes the configuration like Proxmox VE
+# Changes the configuration like Proxmox VE, and only the version that --digest
+# is for
 cat > "$R/bin/qm" <<'EOF'
 #!/bin/sh
 conf=$PVE_NPIV_ROOT/etc/pve/qemu-server/$2.conf log=
 [ "$1" = set ] || exit 1
 vmid=$2
 shift 2
+sleep 0.2
 while [ $# -gt 0 ]; do
     case $1 in
+    --digest)
+        [ "$2" = "$(sha1sum < "$conf" | cut -d ' ' -f 1)" ] || { echo "detected modified configuration"; exit 1; }
+        ;;
     --delete)
         log="$log $1 $2"
         for key in $(echo "$2" | tr , ' '); do sed -i "/^$key:/d" "$conf"; done
@@ -151,6 +156,8 @@ case "$1 $2" in
 "add map")
     disks=$(grep -lx -e "$name" udev/* | sed 's!.*/!!')
     [ -n "$disks" ] || { echo fail; exit; }
+    # Somebody else changes the VM
+    [ ! -e edit ] || echo "# edited" >> etc/pve/qemu-server/100.conf
     mkdir -p "sys/block/$dm/dm" "sys/block/$dm/slaves"
     echo disk > "dev/$dm"
     for disk in $disks $(cat extra_path 2> /dev/null); do
@@ -467,6 +474,26 @@ is "stop" stop 100
 printf '1 naa.a\n2 naa.b\n' > "$R/luns.1"
 cp "$R/luns.1" "$R/luns.2"
 
+# Two changes at the same time
+put $vmdir/100.conf "scsihw: virtio-scsi-single"
+is "login" "$tool" login 100
+"$tool" attach 100 1 > "$R/out1" 2>&1 &
+one=$!
+"$tool" attach 100 2 > "$R/out2" 2>&1 &
+is "two calls of attach, the first" wait $one
+is "two calls of attach, the second" wait $!
+is "both LUNs are attached" [ "$(grep -c "^scsi[01]: .*naa.[ab]," "$R/$vmdir/100.conf")" -eq 2 ]
+is "they have different numbers" [ "$(sed -n 's/^\(scsi[0-9]*\):.*/\1/p' "$R/$vmdir/100.conf" | sort -u | wc -l)" -eq 2 ]
+"$tool" detach 100 1 > "$R/out1" 2>&1 &
+one=$!
+"$tool" detach 100 2 > "$R/out2" 2>&1 &
+is "two calls of detach, the first" wait $one
+is "two calls of detach, the second" wait $!
+touch "$R/edit"
+fails "attach while somebody else changes the VM" "modified configuration" "$tool" attach 100 1
+rm "$R/edit"
+is "the change is kept" grep "^# edited" "$R/$vmdir/100.conf"
+is "logout" "$tool" logout 100
 put $vmdir/100.conf "$disks"
 
 is "remove" "$tool" remove 100
