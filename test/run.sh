@@ -7,7 +7,8 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-tool=$here/../pve-npiv
+src=$here/..
+tool=$src/pve-npiv
 PVE_NPIV_ROOT=$(mktemp -d)
 R=$PVE_NPIV_ROOT
 export PVE_NPIV_ROOT PVE_NPIV_TIME_SCALE=0.1
@@ -54,65 +55,122 @@ phys() {
     kernel_delete "$1" &
 }
 
-# What the kernel does: the virtual port N gets the SCSI host 10N and sees the
-# LUNs that are listed in luns.N as "LUN WWID"
+# What the kernel and udev do: the virtual port N gets the SCSI host 10N and sees
+# the LUNs that are listed in luns.N as "LUN WWID"
 kernel_create() {
     while req=$(cat "$R/sys/class/fc_host/host$1/vport_create") && [ "$req" != quit ]; do
+        (
+        flock 9
         wwpn=${req%:*} v=sys/class/fc_vports/vport-$1:0-0 h=10$1
         put sys/class/fc_host/host$h/port_name "0x$wwpn"
+        put sys/class/fc_host/host$h/node_name "0x${req#*:}"
         r=sys/class/fc_remote_ports/rport-$h:0-1
         put $r/port_name "0x$storage"
         put $r/roles "FCP Target"
-        put $r/port_state Online
+        put $r/port_state "$(cat "$R/rport_state")"
+        dev=/devices/pci0/host$1/vport-$1:0-0/host$h/rport-$h:0-1
+        mkdir -p "$R/sys$dev"
+        ln -s "$R/sys$dev" "$R/$r/device"
         while read -r lun wwid; do
-            s=$r/device/target$h:0:0/$h:0:0:$lun
-            put "$s/type" 0
-            put "$s/wwid" "$wwid"
-            put "$s/state" running
-            put "$s/block/sd$1$lun/size" 2097152
-            put "$s/vendor" ACME
-            put "$s/model" DISK
-            put "dev/disk/by-npiv/path/$wwpn-$storage-lun-$lun" disk
+            s=$dev/target$h:0:0/$h:0:0:$lun
+            disk=sd$(echo "$1$lun" | tr 0-9 a-j)
+            put "sys$s/type" 0
+            [ -z "$wwid" ] || put "sys$s/wwid" "$wwid"
+            put "sys$s/state" running
+            put "sys$s/block/$disk/size" 2097152
+            put "sys$s/vendor" ACME
+            put "sys$s/model" DISK
+            mkdir -p "$R/sys/block/$disk"
+            put "dev/$disk" disk
+            udev "$s/block/$disk"
         done < "$R/luns.$1"
         mkdir -p "$R/$v/device/host$h"
         put $v/node_name "0x${req#*:}"
         put $v/vport_state Active
         put $v/port_name "0x$wwpn"
+        ) 9> "$R/lock.$1"
     done
 }
 kernel_delete() {
     while req=$(cat "$R/sys/class/fc_host/host$1/vport_delete") && [ "$req" != quit ]; do
+        (
+        flock 9
         rm -rf "$R/sys/class/fc_host/host10$1" "$R/dev/disk/by-npiv/path/${req%:*}"-* \
-            "$R/sys/class/fc_remote_ports/rport-10$1:0-1"
+            "$R/sys/class/fc_remote_ports/rport-10$1:0-1" "$R/sys/devices/pci0/host$1" "$R/sys/block/sd$(echo "$1" | tr 0-9 a-j)"*
         rm -rf "$R/sys/class/fc_vports/vport-$1:0-0"
+        ) 9> "$R/lock.$1"
     done
+}
+udev() {
+    "$tool" udev-names "$1" > "$R/names.${1##*/}" 2> /dev/null || return
+    read -r map path < "$R/names.${1##*/}"
+    mkdir -p "$R/dev/disk/by-npiv/path"
+    ln -sfn "../../../${1##*/}" "$R/dev/disk/by-npiv/$path"
+    put "udev/${1##*/}" "$map"
 }
 
 vports() { ls "$R/sys/class/fc_vports" 2>/dev/null | wc -l; }
 no_vports() { [ "$(vports)" -eq 0 ]; }
 two_vports() { [ "$(vports)" -eq 2 ]; }
 no_maps() { ! ls "$R"/sys/block/dm-*; }
+not() { ! "$@"; }
 lacks() { ! grep -e "$1" "$2"; }
 start() { "$tool" "$1" pre-start; }
 stop() { "$tool" "$1" post-stop; }
 
 mkdir -p "$R/bin"
+# Changes the configuration like Proxmox VE
 cat > "$R/bin/qm" <<'EOF'
 #!/bin/sh
-echo "$*" >> "$PVE_NPIV_ROOT/qm.log"
+conf=$PVE_NPIV_ROOT/etc/pve/qemu-server/$2.conf log=
+[ "$1" = set ] || exit 1
+vmid=$2
+shift 2
+while [ $# -gt 0 ]; do
+    case $1 in
+    --delete)
+        log="$log $1 $2"
+        for key in $(echo "$2" | tr , ' '); do sed -i "/^$key:/d" "$conf"; done
+        ;;
+    --*)
+        log="$log $1 $2"
+        sed -i "/^${1#--}:/d" "$conf"
+        echo "${1#--}: $2" >> "$conf"
+        ;;
+    esac
+    shift 2
+done
+echo "set $vmid$log" >> "$PVE_NPIV_ROOT/qm.log"
 EOF
 cat > "$R/bin/multipathd" <<'EOF2'
 #!/bin/sh
-name=${3#npiv-} dm=$PVE_NPIV_ROOT/sys/block/dm-${3##*.} link=$PVE_NPIV_ROOT/dev/disk/by-npiv/${3#npiv-}
-case $1 in
-add)
-    mkdir -p "$dm/dm"
-    echo "mpath-$3" > "$dm/dm/uuid"
-    echo "$3" > "$dm/dm/name"
-    echo disk > "$link"
+cd "$PVE_NPIV_ROOT" || exit
+name=${3#npiv-}
+dm=dm-$(echo "$name" | cksum | cut -d ' ' -f 1) link=dev/disk/by-npiv/$name
+case "$1 $2" in
+"add map")
+    disks=$(grep -lx -e "$name" udev/* | sed 's!.*/!!')
+    [ -n "$disks" ] || { echo fail; exit; }
+    mkdir -p "sys/block/$dm/dm" "sys/block/$dm/slaves"
+    echo disk > "dev/$dm"
+    for disk in $disks $(cat extra_path 2> /dev/null); do
+        [ ! -e "sys/block/$disk" ] || ln -sfn "../../$disk" "sys/block/$dm/slaves/$disk"
+    done
+    echo "mpath-$3" > "sys/block/$dm/dm/uuid"
+    echo "$3" > "sys/block/$dm/dm/name"
+    ln -sfn "../../$(cat wrong_link 2> /dev/null || echo "$dm")" "$link"
     ;;
-remove)
-    [ -e "$PVE_NPIV_ROOT/busy" ] || rm -rf "$dm" "$link"
+"remove map")
+    [ -e busy ] || rm -rf "sys/block/$dm" "$link"
+    ;;
+"show maps")
+    for uuid in sys/block/dm-*/dm/uuid; do
+        [ -e "$uuid" ] || exit
+        n=$(ls "${uuid%/dm/uuid}/slaves" | wc -l)
+        [ ! -e no_active_path ] || n=0
+        echo "$(sed 's/^mpath-//' "$uuid") $n"
+    done
+    exit
     ;;
 esac
 echo ok
@@ -123,6 +181,9 @@ echo "$*" >> "$PVE_NPIV_ROOT/multipath.log"
 EOF2
 chmod 755 "$R"/bin/*
 put proc/sys/kernel/hostname pve1
+put rport_state Online
+mkdir -p "$R/udev"
+printf 'devices {\n}\n' | { mkdir -p "$R/etc/lvm"; cat > "$R/etc/lvm/lvm.conf"; }
 put etc/pve/.members '{"nodelist":{"pve1":{"online":1,"ip":"192.0.2.1"},"pve2":{"online":0,"ip":"192.0.2.2"}}}'
 vmdir=etc/pve/nodes/pve1/qemu-server
 mkdir -p "$R/$vmdir"
@@ -157,7 +218,7 @@ is "two virtual ports" two_vports
 has "the node is stored" "$conf/100.conf" "^node: pve1$"
 is "luns" "$tool" luns 100
 has "luns shows the disk with two paths" "$R/out" "^1  *1 GiB *naa.a *ACME DISK *2 of 2 *-$"
-is "no multipath device for a LUN that is not attached" [ ! -e "$R/sys/block/dm-a" ]
+is "no multipath device for a LUN that is not attached" no_maps
 wwnn=$(sed -n 's/^wwnn: //p' "$conf/100.conf" | tr -d :)
 p0=$(sed -n 's/^port0: \([^ ]*\) .*/\1/p' "$conf/100.conf" | tr -d :)
 d=/dev/disk/by-npiv
@@ -167,34 +228,35 @@ fails "attach with a wrong LUN" "no LUN 7" "$tool" attach 100 7
 is "attach" "$tool" attach 100
 is "attach adds one disk for each LUN" \
     qm_was "set 100 --scsi0 $d/$wwnn-naa.a,backup=0,shared=1 --scsi1 $d/$wwnn-naa.b,backup=0,shared=1"
+is "all disks are attached" "$tool" attach 100
+has "nothing is left to attach" "$R/out" "attached already"
+is "detach by number" "$tool" detach 100 2
+is "detach removes the disk" qm_was "set 100 --delete scsi1"
+has "multipathd forgets the disk" "$R/multipath.log" "^-w npiv-$wwnn-naa.b$"
 is "attach with reservations" "$tool" attach 100 --reservations naa.b
-is "this disk has one path" qm_was "set 100 --scsi0 $d/path/$p0-$storage-lun-2,backup=0,scsiblock=1,shared=1"
+is "this disk has one path" \
+    qm_was "set 100 --scsi1 $d/path/$p0-$storage-lun-2-naa.b,backup=0,scsiblock=1,shared=1"
+single=$(sed -n 's/^scsi1: \([^,]*\),.*/\1/p' "$R/$vmdir/100.conf")
+is "detach by the disk in the VM" "$tool" detach 100 scsi1
+is "detach removes the disk" qm_was "set 100 --delete scsi1"
+fails "detach of a disk that is not attached" "no LUN scsi2" "$tool" detach 100 scsi2
 is "logout" "$tool" logout 100
 is "no virtual port is left" no_vports
 is "no multipath device is left" no_maps
 is "the node is removed" lacks "^node" "$conf/100.conf"
 
 disks="scsihw: virtio-scsi-single
+hookscript: local:snippets/pve-npiv
 scsi0: $d/$wwnn-naa.a,backup=0,shared=1
-scsi3: $d/path/$p0-$storage-lun-2,backup=0,scsiblock=1,shared=1"
+scsi3: $single,backup=0,scsiblock=1,shared=1"
 put $vmdir/100.conf "$disks"
 is "start" start 100
 is "the start logs in" two_vports
-is "the start makes the multipath device" [ -e "$R/sys/block/dm-a" ]
+is "the start makes the multipath device" grep -qx "mpath-npiv-$wwnn-naa.a" "$R"/sys/block/dm-*/dm/uuid
 is "start with ports that are left over" start 100
 is "luns" "$tool" luns 100
 has "luns shows the disks of the VM" "$R/out" "2 of 2 *scsi0$"
 has "luns shows a disk with one path" "$R/out" "2 of 2 *scsi3 (one path)$"
-is "attach again" "$tool" attach 100
-has "nothing is left to attach" "$R/out" "attached already"
-is "detach by number" "$tool" detach 100 1
-is "detach removes the disk" qm_was "set 100 --delete scsi0"
-has "multipathd forgets the disk" "$R/multipath.log" "^-w npiv-$wwnn-naa.a$"
-is "detach by the disk in the VM" "$tool" detach 100 scsi3
-is "detach removes the disk" qm_was "set 100 --delete scsi3"
-fails "detach of a disk that is not attached" "no LUN scsi2" "$tool" detach 100 scsi2
-
-is "start" start 100
 put run/qemu-server/100.pid 4711
 mkdir -p "$R/proc/4711"
 echo /usr/bin/kvm -id 100 -name x | tr ' ' '\0' > "$R/proc/4711/cmdline"
@@ -228,7 +290,7 @@ put sys/class/fc_host/host2/port_state Online
 
 echo "9 naa.z" > "$R/luns.1"
 cp "$R/luns.1" "$R/luns.2"
-fails "start without LUNs" "^  naa.a$" start 100
+fails "start without LUNs" "^  scsi0: naa.a: missing$" start 100
 is "a failed start logs out" no_vports
 is "luns while the VM is stopped" "$tool" luns 100
 has "luns shows what is missing" "$R/out" "naa.a *- *missing *scsi0$"
@@ -244,24 +306,119 @@ is "stop" stop 100
 # a restored copy, and a copied configuration
 put $vmdir/103.conf "scsi0: $d/$wwnn-naa.a,backup=0,shared=1"
 fails "start of a copy" "but not the Fibre Channel port" start 103
-put $vmdir/103.conf "scsi0: $d/path/$p0-$storage-lun-1,backup=0,scsiblock=1,shared=1"
+put $vmdir/103.conf "scsi0: $single,backup=0,scsiblock=1,shared=1"
 fails "start of a copy, one path" "but not the Fibre Channel port" start 103
 is "login of the original" "$tool" login 100
 sed 's/^#.*//' "$conf/100.conf" > "$conf/103.conf"
 fails "two VMs with the same port name" "belongs to VM 1.., too" start 103
-fails "logout of the copy" "belongs to VM 1.., too" "$tool" logout 103
-fails "remove for the copy" "belongs to VM 1.., too" "$tool" remove 103
+fails "logout of the copy" "belongs to VM 100" "$tool" logout 103
+fails "remove for the copy" "belongs to VM 100" "$tool" remove 103
 is "the ports of the original stay" two_vports
 fails "the original, too" "belongs to VM 1.., too" start 100
 put $vmdir/103.conf "scsi0: $d/$wwnn-naa.a,backup=0,shared=1"
 sed -i 's/^\(port.: 20:0.\):02/\1:03/' "$conf/103.conf"
 fails "two VMs with the same node name" "belongs to VM 1.., too" start 103
+fails "logout of a copy with the same node name" "belongs to VM 100" "$tool" logout 103
+is "the ports of the original stay" two_vports
 rm "$conf/103.conf"
 is "logout of the original" "$tool" logout 100
 is "no virtual port is left" no_vports
+echo "nonsense" > "$conf/103.conf"
+fails "start if the ports of another VM are unknown" "cannot check whether VM 103" start 100
+is "no virtual port is left" no_vports
+rm "$conf/103.conf"
+
+# A virtual port with our name from somebody else
+foreign() {
+    echo "$1:$2" > "$R/sys/class/fc_host/host1/vport_create"
+    until [ -e "$R/sys/class/fc_vports/vport-1:0-0/port_name" ]; do sleep 0.1; done
+}
+delete_foreign() {
+    echo "$1:$2" > "$R/sys/class/fc_host/host1/vport_delete"
+    while [ -e "$R/sys/class/fc_vports/vport-1:0-0" ]; do sleep 0.1; done
+}
+foreign "$p0" "$wwnn"
+fails "start with a virtual port from somebody else" "has not created it" start 100
+fails "login with it" "has not created it" "$tool" login 100
+fails "logout with it" "has not created it" "$tool" logout 100
+fails "attach with it" "has not created it" "$tool" attach 100
+is "it stays" [ "$(vports)" -eq 1 ]
+is "luns" "$tool" luns 100
+has "luns shows that it is not ours" "$R/out" "^port0.*not from pve-npiv"
+is "its disks do not belong to the VM" lacks "naa.a .* of " "$R/out"
+delete_foreign "$p0" "$wwnn"
+foreign "$p0" 2000000000000099
+fails "a virtual port with another node name" "has not created it" start 100
+is "it stays" [ "$(vports)" -eq 1 ]
+delete_foreign "$p0" 2000000000000099
+
+# The storage system shows another LUN with the same number
+printf '1 naa.a\n2 naa.c\n' > "$R/luns.1"
+cp "$R/luns.1" "$R/luns.2"
+fails "start with another LUN in place of a disk" "scsi3: .*lun-2-naa.b: the storage system shows naa.c" start 100
+is "a failed start logs out" no_vports
+fails "attach to this VM" "scsi3: .*lun-2-naa.b: the storage system shows naa.c" "$tool" attach 100
+printf '1 naa.a\n2 naa.b\n' > "$R/luns.1"
+cp "$R/luns.1" "$R/luns.2"
+is "start with the right LUNs" start 100
+sdev() { echo "$R/sys/devices/pci0/host1/vport-1:0-0/host101/rport-101:0-1/target101:0:0/101:0:0:$1"; }
+running() { echo "/usr/bin/kvm -id 100 -name x" | tr ' ' '\0' > "$R/proc/4711/cmdline"; }
+running
+echo naa.c > "$(sdev 2)/wwid"
+fails "rescan of a running VM with another LUN" "scsi3: .*the storage system shows naa.c" "$tool" rescan 100
+is "its device stays" [ ! -e "$(sdev 2)/delete" ]
+rm "$R/proc/4711/cmdline"
+printf '1 naa.a\n2 naa.c\n' > "$R/luns.1"
+is "stop" stop 100
+is "detach the wrong disk" "$tool" detach 100 scsi3
+is "attach the new LUN" "$tool" attach 100 --reservations naa.c
+is "start with the new LUN" start 100
+is "stop" stop 100
+printf '1 naa.a\n2\n' > "$R/luns.1"
+fails "start if the LUN has no WWID any more" "shows a LUN without a WWID" start 100
+put $vmdir/100.conf "$disks"
+printf '1 naa.a\n2 naa.b\n5\n' > "$R/luns.1"
+cp "$R/luns.1" "$R/luns.2"
+is "attach all with a LUN without a WWID" "$tool" attach 100
+has "it says that this LUN is not attached" "$R/out" "does not report a WWID for LUN 5\."
+is "it is not attached" lacks "lun-5\|_none" "$R/$vmdir/100.conf"
+fails "attach a LUN without a WWID" "does not report a WWID for LUN 5\." "$tool" attach 100 5
+printf '1 naa.a\n2 naa.b\n' > "$R/luns.1"
+cp "$R/luns.1" "$R/luns.2"
+
+# A device that exists, but cannot be used
+put $vmdir/100.conf "scsi0: $d/$wwnn-naa.a,backup=0,shared=1"
+touch "$R/no_active_path"
+fails "start without a working path" "scsi0: naa.a: none of its paths works" start 100
+rm "$R/no_active_path"
+echo sdz > "$R/wrong_link"
+fails "start with a wrong link" "scsi0: naa.a: udev has not made the link" start 100
+rm "$R/wrong_link"
+echo sdbc > "$R/extra_path"
+fails "start with a path to another LUN" "scsi0: naa.a: its path sdbc leads to naa.b" start 100
+rm "$R/extra_path"
+put $vmdir/100.conf "scsi3: $single,backup=0,scsiblock=1,shared=1"
+put rport_state Blocked
+fails "start with a disk whose path is down" "the path is Blocked" start 100
+put rport_state Online
+is "a failed start logs out" no_vports
+
+# WWIDs that look the same if characters are lost
+put $vmdir/100.conf "scsihw: virtio-scsi-single"
+printf '1 t10.A-B_C\n2 t10.A-B,C\n3 t10.A-B C\n' > "$R/luns.1"
+cp "$R/luns.1" "$R/luns.2"
+is "attach LUNs with similar WWIDs" "$tool" attach 100
+is "each one is a disk with its own name" qm_was "set 100 --scsi0 $d/$wwnn-t10.A-B_5FC,backup=0,shared=1 --scsi1 \
+$d/$wwnn-t10.A-B_2CC,backup=0,shared=1 --scsi2 $d/$wwnn-t10.A-B_20C,backup=0,shared=1"
+is "start" start 100
+is "stop" stop 100
+printf '1 naa.a\n2 naa.b\n' > "$R/luns.1"
+cp "$R/luns.1" "$R/luns.2"
+
+put $vmdir/100.conf "$disks"
 
 is "remove" "$tool" remove 100
-has "remove deletes the disks" "$R/qm.log" "^set 100 --delete scsi0,scsi3$"
+has "remove deletes the disks" "$R/qm.log" "^set 100 --delete scsi0,scsi3,hookscript$"
 is "the configuration is removed" [ ! -e "$conf/100.conf" ]
 
 # LVM
@@ -288,19 +445,42 @@ put sys/class/fc_host/host7/node_name 0x2000020000000001
 put sys/class/fc_host/host7/port_name 0x2001020000000001
 put sys/class/fc_remote_ports/rport-7:0-1/port_name 0x5000000000000001
 dev=/devices/pci0000:00/0000:05:00.0/host5/vport-5:0-0/host7/rport-7:0-1/target7:0:1/7:0:1:3
-n=2000020000000001 p=2001020000000001-5000000000000001-lun-3
-# id TEXT ARGUMENT RESULT
-id_is() { "$here/../udev/pve-npiv-id" "$2" > "$R/out"; is_same "$1" "$3"; }
-is_same() { if [ "$(cat "$R/out")" = "$2" ]; then ok "$1"; else bad "$1"; fi; }
-id_is "name of a disk without a WWID" $dev/block/sdb "$n-$p $p"
-put $dev/wwid "naa.6001405000000001"
+n=2000020000000001 place=path/2001020000000001-5000000000000001-lun-3
 mkdir -p "$R/sys$dev"
-cp "$R$dev/wwid" "$R/sys$dev/wwid"
-id_is "name of a disk" $dev/block/sdb "$n-naa.6001405000000001 $p"
-id_is "name of a partition" $dev/block/sdb/sdb12 "$n-naa.6001405000000001-part12 $p-part12"
-echo "t10.ACME    DISK, 1" > "$R/sys$dev/wwid"
-id_is "name of a disk with an unusual WWID" $dev/block/sdb "$n-t10.ACME_DISK_1 $p"
+# id TEXT ARGUMENT RESULT
+id_is() { "$tool" udev-names "$2" > "$R/out"; is_same "$1" "$3"; }
+is_same() { if [ "$(cat "$R/out")" = "$2" ]; then ok "$1"; else bad "$1"; fi; }
+fails "no name for a virtual port from somebody else" "not from pve-npiv" "$tool" udev-names $dev/block/sdb
+put run/pve-npiv/port-2001020000000001 "100 $n host6"
+fails "no name for a port on another adapter" "not from pve-npiv" "$tool" udev-names $dev/block/sdb
+put run/pve-npiv/port-2001020000000001 "100 2000020000000002 host5"
+fails "no name for a port with another node name" "not from pve-npiv" "$tool" udev-names $dev/block/sdb
+fails "no name for a disk of the host" "not behind a virtual port" "$tool" udev-names \
+    /devices/pci0000:00/0000:05:00.0/host5/rport-5:0-1/target5:0:1/5:0:1:3/block/sdb
+put run/pve-npiv/port-2001020000000001 "100 $n host5"
+id_is "name of a disk without a WWID" $dev/block/sdb "none $place-_none"
+wwid() { printf '%s\n' "$1" > "$R/sys$dev/wwid"; }
+wwid "naa.6001405000000001"
+id_is "name of a disk" $dev/block/sdb "$n-naa.6001405000000001 $place-naa.6001405000000001"
+id_is "name of a SCSI device" $dev "$n-naa.6001405000000001 $place-naa.6001405000000001"
+id_is "name of a partition" $dev/block/sdb/sdb12 "$n-naa.6001405000000001 $place-naa.6001405000000001_part12"
 id_is "name of a multipath device" mpath-npiv-$n-naa.6001405000000001 "$n-naa.6001405000000001"
+wwid "t10.ACME  DISK, 1 "
+id_is "every character counts" $dev/block/sdb \
+    "$n-t10.ACME_20_20DISK_2C_201_20 $place-t10.ACME_20_20DISK_2C_201_20"
+# A name string of the storage system can have bytes that are not text
+printf 'iqn.x\303\0\0\n' > "$R/sys$dev/wwid"
+id_is "bytes that are not text" $dev/block/sdb "$n-iqn.x_C3_00_00 $place-iqn.x_C3_00_00"
+long=t10.$(printf '%0100d' 0 | tr 0 ' ')
+wwid "${long}A"
+"$tool" udev-names $dev/block/sdb > "$R/name_a"
+wwid "${long}B"
+"$tool" udev-names $dev/block/sdb > "$R/name_b"
+is "long WWIDs have different names" not cmp -s "$R/name_a" "$R/name_b"
+# The UUID of a multipath device can have 128 characters
+is "the names of long WWIDs are short enough" sh -c \
+    'read -r map path < "$1" && [ ${#map} -le 117 ] && [ ${#path} -le 200 ]' sh "$R/name_a"
+is "a name has only characters that udev accepts" not grep '[^A-Za-z0-9 ./_-]' "$R/name_a"
 if udevadm verify --help > /dev/null 2>&1; then
     is "udev rule" udevadm verify --resolve-names=never "$here/../udev/57-pve-npiv.rules"
 fi

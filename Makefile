@@ -14,7 +14,6 @@ all:
 
 files:
 	install -D -m 755 pve-npiv $(DESTDIR)/usr/sbin/pve-npiv
-	install -D -m 755 udev/pve-npiv-id $(DESTDIR)/usr/lib/udev/pve-npiv-id
 	install -D -m 644 udev/57-pve-npiv.rules $(DESTDIR)/usr/lib/udev/rules.d/57-pve-npiv.rules
 	install -D -m 644 pve-npiv.multipath.conf $(DESTDIR)/etc/multipath/conf.d/pve-npiv.conf
 	install -d $(DESTDIR)/var/lib/vz/snippets
@@ -25,8 +24,7 @@ install: files
 
 uninstall:
 	sh debian/prerm remove
-	rm -f /usr/sbin/pve-npiv /usr/lib/udev/pve-npiv-id \
-	  /usr/lib/udev/rules.d/57-pve-npiv.rules \
+	rm -f /usr/sbin/pve-npiv /usr/lib/udev/rules.d/57-pve-npiv.rules \
 	  /etc/multipath/conf.d/pve-npiv.conf /var/lib/vz/snippets/pve-npiv
 	sh debian/postrm remove
 
@@ -47,7 +45,7 @@ check:
 	sh test/run.sh
 
 lint:
-	shellcheck -S warning test/*.sh udev/pve-npiv-id debian/postinst debian/prerm debian/postrm
+	shellcheck -S warning test/*.sh debian/postinst debian/prerm debian/postrm
 	perlcritic --severity 4 pve-npiv
 
 clean:

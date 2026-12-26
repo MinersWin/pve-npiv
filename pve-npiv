@@ -13,6 +13,7 @@
 use strict;
 use warnings;
 
+use Digest::SHA qw(sha256_hex);
 use Errno qw(EBUSY ENOENT);
 use Fcntl qw(:DEFAULT :flock);
 use File::Path qw(make_path);
@@ -46,6 +47,7 @@ my $MAX_SCSI = 30;
 my $LOGIN_TIMEOUT = 15;
 my $LUN_TIMEOUT = 30;
 my $LOGOUT_TIMEOUT = 60;
+my $MAX_ID = 100;                # what fits into the UUID of a multipath device
 # The tests do not wait that long
 my $TIME_SCALE = $ENV{PVE_NPIV_TIME_SCALE} // 1;
 
@@ -155,6 +157,17 @@ sub parse_wwn {
 sub show_wwn {
     my ($wwn) = @_;
     return join(':', $wwn =~ /../g);
+}
+
+# The WWID of a LUN can have any characters, but it becomes part of the names of
+# devices and links.  Every byte except letters, digits, dot and hyphen is
+# written as _HH, so different WWIDs always have different names.  "_s" does not
+# occur in these, so a hash cannot be mistaken for one.
+sub encode_id {
+    my ($wwid) = @_;
+
+    (my $id = $wwid) =~ s/([^A-Za-z0-9.-])/sprintf('_%02X', ord($1))/ge;
+    return length($id) <= $MAX_ID ? $id : '_sha256.' . sha256_hex($wwid);
 }
 
 sub show_size {
@@ -279,7 +292,7 @@ sub check_unique {
     for my $vmid (configured_vms()) {
         next if $vmid == $conf->{vmid};
         my $other = eval { load_conf($vmid) };
-        warn $@ if $@;
+        die "cannot check whether VM $vmid has the same port names: $@" if $@;
         next if !$other;
         for my $wwn ($other->{wwnn}, map { $_->{wwpn} } @{ $other->{ports} }) {
             die 'the name ' . show_wwn($wwn) . " belongs to VM $vmid, too. Delete the file of the copy in"
@@ -301,7 +314,7 @@ sub vm_node {
 }
 
 # The name of a disk is NODENAME-WWID for a multipath device, and
-# path/PORTNAME-STORAGEPORT-lun-N for a single path.
+# path/PORTNAME-STORAGEPORT-lun-N-WWID for a single path.
 sub load_vm {
     my ($vmid) = @_;
 
@@ -380,16 +393,55 @@ sub physical_ports {
     return @ports;
 }
 
-sub find_vport {
+# Who has created a virtual port is in a file, because the names alone do not
+# tell.  The udev rule needs it, too.
+sub marker {
     my ($wwpn) = @_;
+    return "$RUN_DIR/port-$wwpn";
+}
 
+# The virtual ports of this host that have a name of the VM
+sub vports_of {
+    my ($conf) = @_;
+
+    my %wwpn = map { $_->{wwpn} => 1 } @{ $conf->{ports} };
+    my @vports;
     for my $name (names("$FC_VPORT/vport-*")) {
-        next if (parse_wwn(attr("$FC_VPORT/$name/port_name")) // '') ne $wwpn;
+        my $wwpn = parse_wwn(attr("$FC_VPORT/$name/port_name")) // next;
+        my $wwnn = parse_wwn(attr("$FC_VPORT/$name/node_name")) // next;
+        next if !$wwpn{$wwpn} && $wwnn ne $conf->{wwnn};
         my ($parent) = $name =~ /^vport-(\d+):/;
         my ($host) = names("$FC_VPORT/$name/device/host*");
-        return { name => $name, parent => "host$parent", host => $host };
+        my $owner = attr(marker($wwpn));
+        push @vports, {
+            name => $name, wwpn => $wwpn, wwnn => $wwnn, parent => "host$parent", host => $host,
+            own => $wwnn eq $conf->{wwnn} && $owner eq "$conf->{vmid} $wwnn host$parent",
+            vmid => $owner =~ /^(\d+) $wwnn host$parent$/ ? $1 : undef,
+        };
     }
-    return;
+    return @vports;
+}
+
+# The virtual ports that pve-npiv has created for this VM.  Nobody else may
+# have one with these names.
+sub own_vports {
+    my ($conf) = @_;
+
+    my @vports = vports_of($conf);
+    for my $vport (grep { !$_->{own} } @vports) {
+        my $text = "the virtual port $vport->{name} (" . show_wwn($vport->{wwpn}) . ") has a name of VM $conf->{vmid}";
+        die "$text, but it belongs to VM $vport->{vmid}\n" if $vport->{vmid} && $vport->{vmid} != $conf->{vmid};
+        die "$text, but pve-npiv has not created it. If nothing uses it, delete it: echo"
+            . " $vport->{wwpn}:$vport->{wwnn} > /sys/class/fc_host/$vport->{parent}/vport_delete\n";
+    }
+    return @vports;
+}
+
+sub find_vport {
+    my ($conf, $port) = @_;
+
+    my ($vport) = grep { $_->{own} && $_->{wwpn} eq $port->{wwpn} } vports_of($conf);
+    return $vport;
 }
 
 sub vport_state {
@@ -397,22 +449,35 @@ sub vport_state {
     return attr("$FC_VPORT/$vport->{name}/vport_state");
 }
 
+# What a user wants to know about a port of a VM
+sub show_state {
+    my ($conf, $port) = @_;
+
+    my ($vport) = grep { $_->{wwpn} eq $port->{wwpn} } vports_of($conf);
+    return 'logged out' if !$vport;
+    return vport_state($vport) . " on $vport->{parent}" if $vport->{own};
+    return "$vport->{name} on $vport->{parent} has this name, but is not from pve-npiv" if !$vport->{vmid};
+    return "in use by VM $vport->{vmid}";
+}
+
+# The caller has made sure that it is ours
 sub delete_vport {
     my ($vport) = @_;
 
     my $dir = "$FC_VPORT/$vport->{name}";
-    my @wwn = map { parse_wwn(attr("$dir/$_")) } qw(port_name node_name);
-    return if grep { !$_ } @wwn;
     for my $path (port_paths($vport)) {
-        die "/dev/$path->{disk} is in use on this host\n" if in_use($path);
+        # Tools like multipath open a disk for a moment when it changes
+        wait_until(10, sub { !in_use($path) })
+            or die "/dev/$path->{disk} is in use on this host, see 'lsblk' and 'fuser -v /dev/$path->{disk}'\n";
     }
     # The driver may refuse this while the port is logging in
     my $done = wait_until($LOGOUT_TIMEOUT, sub {
         return 1 if !-e $dir;
-        set_attr("$FC_HOST/$vport->{parent}/vport_delete", "$wwn[0]:$wwn[1]");
+        set_attr("$FC_HOST/$vport->{parent}/vport_delete", "$vport->{wwpn}:$vport->{wwnn}");
         return wait_until(5, sub { !-e $dir });
     });
     die "cannot remove the virtual port $vport->{name}, see the kernel log\n" if !$done;
+    unlink marker($vport->{wwpn});
     return;
 }
 
@@ -438,10 +503,13 @@ sub login_port {
 
     my $err;
     for my $phys (@online ? @online : @fit) {
+        # udev needs this as soon as the first LUN appears
+        write_file(marker($port->{wwpn}), "$conf->{vmid} $conf->{wwnn} $phys->{host}\n");
         my $file = "$FC_HOST/$phys->{host}/vport_create";
         my $reason = set_attr($file, "$port->{wwpn}:$conf->{wwnn}") ? 'see the kernel log' : "$!";
         my $vport;
-        if (!wait_until(5, sub { $vport = find_vport($port->{wwpn}) })) {
+        if (!wait_until(5, sub { $vport = find_vport($conf, $port) })) {
+            unlink marker($port->{wwpn});
             $err = "$port->{id}: $phys->{host} is $phys->{state} and did not create a virtual port"
                 . " ($phys->{used} of $phys->{max} are in use): $reason\n";
             next;
@@ -467,10 +535,10 @@ sub login_port {
 
 # Disks
 
-# Is there a disk with this name in /dev?
-sub have_disk {
+# The device that this disk is in /dev, for example sdb
+sub link_target {
     my ($name) = @_;
-    return -b "$LINK_DIR/$name" || ($ROOT && -e "$LINK_DIR/$name");
+    return (readlink("$LINK_DIR/$name") // '') =~ s!.*/!!r;
 }
 
 # Has someone mounted the disk on the host, or does a volume use it?
@@ -483,6 +551,18 @@ sub in_use {
     return $busy;
 }
 
+# The WWID of a SCSI device, or an empty string.  A name can end with spaces.
+sub read_id {
+    my ($dir) = @_;
+    return encode_id((read_file("$dir/wwid") // '') =~ s/\n\z//r);
+}
+
+# Where a path is, and the LUN that has been there
+sub path_name {
+    my ($wwpn, $storage, $lun, $id) = @_;
+    return "path/$wwpn-$storage-lun-$lun-" . ($id eq '' ? '_none' : $id);
+}
+
 # The disks that a virtual port sees
 sub port_paths {
     my ($vport) = @_;
@@ -490,43 +570,42 @@ sub port_paths {
     my @paths;
     (my $num = $vport->{host} // '') =~ s/^host//;
     return if $num eq '';
-    my $wwpn = parse_wwn(attr("$FC_HOST/$vport->{host}/port_name")) // '';
     for my $rport (names("$FC_RPORT/rport-$num:*")) {
         my $storage = parse_wwn(attr("$FC_RPORT/$rport/port_name")) // next;
         for my $dev (glob("$FC_RPORT/$rport/device/target*/[0-9]*:*:*:*")) {
             next if attr("$dev/type") ne '0';
             my ($lun) = $dev =~ /:(\d+)$/;
             my ($disk) = map { s!.*/!!r } glob("$dev/block/*");
-            # The same as in udev/pve-npiv-id
-            my $name = "$wwpn-$storage-lun-$lun";
-            (my $wwid = attr("$dev/wwid")) =~ s/[^A-Za-z0-9._-]+/_/g;
+            my $id = read_id($dev);
+            my $state = attr("$FC_RPORT/$rport/port_state");
+            $state = attr("$dev/state") if $state eq 'Online';
             push @paths, {
-                name => "path/$name",
-                wwid => $wwid ne '' ? $wwid : $name,
+                name => path_name($vport->{wwpn}, $storage, $lun, $id),
+                id => $id,
                 lun => $lun,
                 dir => $dev,
                 disk => $disk,
                 size => $disk ? (attr("$dev/block/$disk/size") || 0) * 512 : 0,
                 model => join(' ', attr("$dev/vendor"), attr("$dev/model")),
-                state => attr("$dev/state"),
+                state => $state,
             };
         }
     }
     return @paths;
 }
 
-# The LUNs of a VM, each with all its paths
+# The LUNs of a VM, each with all its paths.  Without a WWID, nobody knows
+# which paths belong together.
 sub all_luns {
     my ($conf) = @_;
 
     my %luns;
-    for my $port (@{ $conf->{ports} }) {
-        for my $path (port_paths(find_vport($port->{wwpn}) // {})) {
-            my $lun = $luns{ $path->{wwid} } //= { %$path, name => "$conf->{wwnn}-$path->{wwid}", paths => [] };
-            push @{ $lun->{paths} }, $path;
-        }
+    for my $path (map { port_paths($_) } grep { $_->{own} } vports_of($conf)) {
+        my $name = $path->{id} eq '' ? $path->{name} : "$conf->{wwnn}-$path->{id}";
+        my $lun = $luns{$name} //= { %$path, name => $name, paths => [] };
+        push @{ $lun->{paths} }, $path;
     }
-    my @luns = sort { $a->{lun} <=> $b->{lun} || $a->{wwid} cmp $b->{wwid} } values %luns;
+    my @luns = sort { $a->{lun} <=> $b->{lun} || $a->{name} cmp $b->{name} } values %luns;
     return @luns;
 }
 
@@ -550,13 +629,18 @@ sub multipathd {
     return $out;
 }
 
-# The multipath devices of a VM on this host: name of the disk => name of the
-# device, which is something else with "user_friendly_names" in multipath.conf
+# The multipath devices of a VM on this host by the name of the disk.  The name
+# of the device is something else with "user_friendly_names" in multipath.conf.
 sub vm_maps {
     my ($conf) = @_;
 
-    return map { attr("$_/dm/uuid") =~ /^mpath-npiv-($conf->{wwnn}-.*)/ ? ($1 => attr("$_/dm/name")) : () }
-        glob("$BLOCK/dm-*");
+    my %maps;
+    for my $dir (glob("$BLOCK/dm-*")) {
+        next if attr("$dir/dm/uuid") !~ /^mpath-npiv-($conf->{wwnn}-.*)/;
+        my ($name, @paths) = ($1, map { s!.*/!!r } glob("$dir/slaves/*"));
+        $maps{$name} = { name => attr("$dir/dm/name"), dev => $dir =~ s!.*/!!r, paths => \@paths };
+    }
+    return %maps;
 }
 
 sub remove_map {
@@ -564,14 +648,15 @@ sub remove_map {
 
     my $map = {vm_maps($conf)}->{$name} // return;
     # Requests that wait for a path would block this
-    multipathd('disablequeueing', 'map', $map);
+    multipathd('disablequeueing', 'map', $map->{name});
     my $done = wait_until(10, sub {
-        multipathd('remove', 'map', $map);
+        multipathd('remove', 'map', $map->{name});
         return !{vm_maps($conf)}->{$name};
     });
     return if $done;
-    multipathd('restorequeueing', 'map', $map);
-    die "the disk $name is still in use on this host\n";
+    multipathd('restorequeueing', 'map', $map->{name});
+    die "the disk $name is still in use on this host, see 'lsblk' and 'fuser -v /dev/$map->{dev}'."
+        . " The ports stay logged in until it is free\n";
 }
 
 # multipathd remembers the WWIDs that it shall make multipath devices of
@@ -582,23 +667,95 @@ sub forget_map {
     return;
 }
 
-# Wait until these disks are there.  Returns an error message if not.
-sub wait_disks {
-    my ($conf, @names) = @_;
+# The devices of the VM now.  The multipath devices come first: a path that is
+# part of one has to be among the paths of the LUNs, too.
+sub san_state {
+    my ($conf) = @_;
 
-    my (@missing, %answer);
+    my %maps = vm_maps($conf);
+    my %active = %maps ? multipathd('show', 'maps', 'raw', 'format', '%w %N') =~ /^npiv-(\S+)\s+(\d+)\s*$/mg : ();
+    my @luns = all_luns($conf);
+    return { maps => \%maps, active => \%active, luns => \@luns, paths => [map { @{ $_->{paths} } } @luns] };
+}
+
+# Is there another LUN behind this disk than the one that was attached?  This
+# happens if the storage system maps another LUN to the same number.
+sub wrong_lun {
+    my ($conf, $san, $name) = @_;
+
+    if ($name =~ m!^(path/[0-9a-f]{16}-[0-9a-f]{16}-lun-\d+)-(.+)$!) {
+        my ($place, $id) = ($1, $2);
+        my ($path) = grep { index($_->{name}, "$place-") == 0 } @{ $san->{paths} };
+        return if !$path || $path->{id} eq $id;
+        return 'the storage system shows ' . ($path->{id} || 'a LUN without a WWID') . ' in its place';
+    }
+    for my $disk (@{ ($san->{maps}->{$name} // {})->{paths} // [] }) {
+        next if !-e "$BLOCK/$disk";
+        my ($path) = grep { ($_->{disk} // '') eq $disk } @{ $san->{paths} };
+        return "its path $disk does not belong to this VM" if !$path;
+        return "its path $disk leads to " . ($path->{id} || 'a LUN without a WWID') if $name ne "$conf->{wwnn}-$path->{id}";
+    }
+    return;
+}
+
+# Why can the VM not use this disk now?
+sub disk_error {
+    my ($san, $name) = @_;
+
+    my ($lun) = grep { $_->{name} eq $name } @{ $san->{luns} }, @{ $san->{paths} };
+    return 'missing' if !$lun;
+    return 'it has no WWID' if $lun->{id} eq '';
+    my $dev = $lun->{disk} // return 'the host has no block device for it';
+    if ($name =~ m!^path/!) {
+        return "the path is $lun->{state}" if $lun->{state} ne 'running';
+    } else {
+        my $map = $san->{maps}->{$name} // return 'multipathd has no multipath device for it';
+        return 'none of its paths works' if !$san->{active}->{$name};
+        $dev = $map->{dev};
+    }
+    return "udev has not made the link $LINK_DIR/$name" if link_target($name) ne $dev;
+    return;
+}
+
+# How a user knows this disk
+sub show_disk {
+    my ($vm, $name) = @_;
+
+    my ($slot) = grep { $vm->{disks}->{$_}->{name} eq $name } sort keys %{ $vm->{disks} };
+    return ($slot ? "$slot: " : '') . $name =~ s/^[0-9a-f]{16}-//r;
+}
+
+# Refuse to use disks that have become another LUN
+sub check_identity {
+    my ($conf, $vm, $san, @names) = @_;
+
+    my %wrong = map { $_ => wrong_lun($conf, $san, $_) // '' } @names;
+    my @wrong = grep { $wrong{$_} } sort keys %wrong;
+    return if !@wrong;
+    die "these disks are not the LUNs that were attached to VM $conf->{vmid}:\n"
+        . join('', map { '  ' . show_disk($vm, $_) . ": $wrong{$_}\n" } @wrong)
+        . "If the change is intended, use 'pve-npiv detach' for the disk and 'pve-npiv attach' for the new LUN\n";
+}
+
+# Wait until the VM can use these disks
+sub wait_disks {
+    my ($conf, $vm, @names) = @_;
+
+    my (%error, %answer);
     wait_until($LUN_TIMEOUT, sub {
-        @missing = grep { !have_disk($_) } @names;
-        return 1 if !@missing;
-        my %there = map { $_->{name} => 1 } all_luns($conf);
-        $answer{$_} = multipathd('add', 'map', "npiv-$_") for grep { $there{$_} } @missing;
-        return !grep { find_vport($_->{wwpn}) } @{ $conf->{ports} };
+        my $san = san_state($conf);
+        check_identity($conf, $vm, $san, @names);
+        %error = map { $_ => disk_error($san, $_) // '' } @names;
+        delete @error{ grep { !$error{$_} } keys %error };
+        return 1 if !%error;
+        $answer{$_} = multipathd('add', 'map', "npiv-$_") for grep { $error{$_} =~ /^multipathd/ } keys %error;
+        return !grep { $_->{own} } vports_of($conf);
     });
-    return if !@missing;
-    return "these LUNs are missing:\n" . join('', map {
-        '  ' . s/^[0-9a-f]{16}-//r . ($answer{$_} ? ": multipathd has no multipath device, it says '$answer{$_}'" : '')
-            . "\n"
-    } @missing) . "Check the zoning and the LUN mapping, and 'pve-npiv luns $conf->{vmid}'\n";
+    return if !%error;
+    die "VM $conf->{vmid} cannot use these LUNs:\n" . join('', map {
+        '  ' . show_disk($vm, $_) . ": $error{$_}"
+            . ($answer{$_} && $error{$_} =~ /^multipathd/ ? ", it says '$answer{$_}'" : '') . "\n"
+    } sort keys %error) . "Check the zoning and the LUN mapping, and 'pve-npiv luns $conf->{vmid}'\n";
 }
 
 # Wait until no more LUNs appear
@@ -607,7 +764,7 @@ sub settle {
 
     my ($count, $since) = (-1, time());
     wait_until(10, sub {
-        my $now = grep { have_disk($_->{name}) } map { @{ $_->{paths} } } all_luns($conf);
+        my $now = grep { link_target($_->{name}) ne '' } map { @{ $_->{paths} } } all_luns($conf);
         ($count, $since) = ($now, time()) if $now != $count;
         return time() - $since > ($count ? 1 : 5) * $TIME_SCALE;
     });
@@ -652,11 +809,11 @@ sub login {
     my ($conf) = @_;
 
     check_unique($conf);
+    my %there = map { $_->{wwpn} => 1 } own_vports($conf);
     lvm_filter(1);
     claim($conf);
     my @errors;
-    for my $port (@{ $conf->{ports} }) {
-        next if find_vport($port->{wwpn});
+    for my $port (grep { !$there{ $_->{wwpn} } } @{ $conf->{ports} }) {
         eval { login_port($conf, $port) };
         push @errors, $@ if $@;
     }
@@ -666,14 +823,10 @@ sub login {
 sub logout {
     my ($conf) = @_;
 
-    # Otherwise these could be the ports of another VM that is running
-    check_unique($conf);
+    my @vports = own_vports($conf);
     my %maps = vm_maps($conf);
     remove_map($conf, $_) for sort keys %maps;
-    for my $port (@{ $conf->{ports} }) {
-        my $vport = find_vport($port->{wwpn}) // next;
-        delete_vport($vport);
-    }
+    delete_vport($_) for @vports;
     if (($conf->{node} // '') eq nodename()) {
         delete $conf->{node};
         save_conf($conf);
@@ -690,9 +843,10 @@ sub refresh {
     if (!vm_running($conf->{vmid})) {
         logout($conf);
     } else {
-        my %attached = map { $_->{name} => 1 } values %{ $vm->{disks} };
-        for my $port (@{ $conf->{ports} }) {
-            my $vport = find_vport($port->{wwpn}) // next;
+        # The place of a disk counts here, also if another LUN is there now
+        my $place = sub { $_[0] =~ s/(-lun-\d+)-.*/$1/r };
+        my %attached = map { $place->($_->{name}) => 1 } values %{ $vm->{disks} };
+        for my $vport (own_vports($conf)) {
             my @paths = port_paths($vport);
             if (!@paths) {
                 delete_vport($vport);
@@ -700,7 +854,7 @@ sub refresh {
             }
             for my $path (@paths) {
                 # A LUN that is not in use comes back if the storage still has it
-                my $keep = $attached{ $path->{name} } || $attached{"$conf->{wwnn}-$path->{wwid}"} || in_use($path);
+                my $keep = $attached{ $place->($path->{name}) } || $attached{"$conf->{wwnn}-$path->{id}"} || in_use($path);
                 set_attr("$path->{dir}/" . ($keep ? 'rescan' : 'delete'), '1');
             }
             set_attr("$SCSI_HOST/$vport->{host}/scan", '- - -');
@@ -763,11 +917,13 @@ sub hook_pre_start {
     }
     die "VM $vmid is running\n" if vm_running($vmid);
 
+    check_unique($conf);
     # Start from scratch: a port that is still there may have lost its paths
     logout($conf);
     print STDERR "pve-npiv: $_" for login($conf);
 
-    if (my $err = wait_disks($conf, map { $_->{name} } values %{ $vm->{disks} })) {
+    if (!eval { wait_disks($conf, $vm, attached($vm)); 1 }) {
+        my $err = $@;
         logout($conf);
         die $err;
     }
@@ -811,11 +967,9 @@ sub cmd_status {
         next if !$conf;
         my $node = vm_node($vmid);
         for my $port (@{ $conf->{ports} }) {
-            my $vport = find_vport($port->{wwpn});
             my $state = !$node ? 'VM does not exist'
-                : $vport ? vport_state($vport) . " on $vport->{parent}, VM " . (vm_running($vmid) ? 'running' : 'stopped')
                 : $conf->{node} && $conf->{node} ne $here ? "logged in on $conf->{node}"
-                : 'logged out';
+                : show_state($conf, $port) . (vm_running($vmid) ? ', VM running' : '');
             push @rows, [$vmid, $node // '-', $port->{id}, show_wwn($port->{wwpn}), $state];
         }
     }
@@ -893,10 +1047,7 @@ sub cmd_add {
 sub show_luns {
     my ($conf, $vm) = @_;
 
-    show_table(0, map {
-        my $vport = find_vport($_->{wwpn});
-        ["$_->{id}:", show_wwn($_->{wwpn}), $vport ? vport_state($vport) . " on $vport->{parent}" : 'logged out']
-    } @{ $conf->{ports} });
+    show_table(0, map { ["$_->{id}:", show_wwn($_->{wwpn}), show_state($conf, $_)] } @{ $conf->{ports} });
 
     my @rows;
     my %gone = %{ $vm->{disks} };
@@ -905,7 +1056,7 @@ sub show_luns {
         my $single = $slot && $gone{$slot}->{name} =~ m!^path/!;
         my $ready = grep { $_->{state} eq 'running' } @{ $lun->{paths} };
         delete $gone{$slot} if $slot;
-        push @rows, [$lun->{lun}, show_size($lun->{size}), $lun->{wwid}, $lun->{model},
+        push @rows, [$lun->{lun}, show_size($lun->{size}), $lun->{id} || '-', $lun->{model},
             $ready . ' of ' . @{ $lun->{paths} }, ($slot // '-') . ($single ? ' (one path)' : '')];
     }
     push @rows, ['-', '-', $gone{$_}->{name} =~ s/^[0-9a-f]{16}-//r, '-', 'missing', $_] for sort keys %gone;
@@ -955,13 +1106,26 @@ sub select_luns {
 
     my %chosen;
     for my $arg (@args) {
-        my @found = grep { ($_->{slot} // '') eq $arg || $_->{wwid} eq $arg || $_->{lun} eq $arg } @$luns;
+        my @found = grep { ($_->{slot} // '') eq $arg || $_->{id} eq $arg || $_->{lun} eq $arg } @$luns;
         die "there is no LUN $arg, see 'pve-npiv luns'\n" if !@found;
-        die "$arg is the number of several LUNs, use the WWID: " . join(' ', map { $_->{wwid} } @found) . "\n"
-            if @found > 1;
-        $chosen{ $found[0]->{wwid} } = 1;
+        die "$arg is the number of several LUNs, use the WWID: " . join(' ', map { $_->{id} || '-' } @found) . "\n"
+            if @found > 1 && grep { $_->{id} ne '' } @found;
+        $chosen{ $_->{name} } = 1 for @found;
     }
-    return grep { $chosen{ $_->{wwid} } } @$luns;
+    return grep { $chosen{ $_->{name} } } @$luns;
+}
+
+sub attached {
+    my ($vm) = @_;
+    return map { $_->{name} } values %{ $vm->{disks} };
+}
+
+sub working_path {
+    my ($lun) = @_;
+
+    my @paths = @{ $lun->{paths} };
+    my ($path) = grep { $_->{state} eq 'running' } @paths;
+    return $path // $paths[0];
 }
 
 sub cmd_attach {
@@ -976,23 +1140,30 @@ sub cmd_attach {
         my $conf = need_conf($vmid);
         check_foreign($vmid, $vm, $conf);
         print STDERR "pve-npiv: $_" for refresh($conf, $vm);
+        check_identity($conf, $vm, san_state($conf), attached($vm));
 
         my @luns = all_luns($conf);
         die "the storage does not show any LUN to VM $vmid. Check the zoning and the LUN mapping\n" if !@luns;
         @luns = select_luns(\@luns, @numbers) if @numbers;
         @luns = grep { !slot_of($vm, $_) } @luns;
-        if (!@luns) {
-            info('These LUNs are attached already');
-            return;
+        # Nobody could notice if there is another LUN in its place later
+        my %unknown = map { $_->{lun} => 1 } grep { $_->{id} eq '' } @luns;
+        if (%unknown) {
+            my $text = 'the storage system does not report a WWID for LUN ' . join(', ', sort keys %unknown)
+                . ". Such a LUN cannot be attached\n";
+            die $text if @numbers;
+            print STDERR "pve-npiv: $text";
+            @luns = grep { $_->{id} ne '' } @luns;
         }
+        info('These LUNs are attached already') if !@luns && !%unknown;
+        return if !@luns;
         my @free = grep { !$vm->{used}->{"scsi$_"} } 0 .. $MAX_SCSI;
         die 'the VM has only ' . scalar(@free) . ' free SCSI disks, but there are ' . scalar(@luns)
             . " LUNs. Name the ones that you want to attach\n" if @luns > @free;
 
         # A reservation belongs to one path, so the guest gets exactly that one
-        my @names = map { $single ? $_->{paths}->[0]->{name} : $_->{name} } @luns;
-        my $err = wait_disks($conf, @names);
-        die $err if $err;
+        my @names = map { $_->{name} } $single ? map { working_path($_) } @luns : @luns;
+        wait_disks($conf, $vm, @names);
         my $options = $single ? $PATH_OPTIONS : $DISK_OPTIONS;
         qm('set', $vmid, map { ('--scsi' . shift(@free), "/dev/disk/by-npiv/$_,$options") } @names);
         complain("the VM uses the SCSI controller '" . ($vm->{scsihw} // 'lsi') . "'. virtio-scsi-single is the"
@@ -1012,7 +1183,7 @@ sub cmd_detach {
         my %number = map { (slot_of($vm, $_) // '') => $_->{lun} } all_luns($conf);
         my @luns = map {
             my $name = $vm->{disks}->{$_}->{name};
-            { slot => $_, name => $name, wwid => $name =~ s/^[0-9a-f]{16}-//r, lun => $number{$_} // '' }
+            { slot => $_, name => $name, id => $name =~ s!^(?:path/.*?-lun-\d+|[0-9a-f]{16})-!!r, lun => $number{$_} // '' }
         } sort keys %{ $vm->{disks} };
         my @chosen = select_luns(\@luns, @args);
         qm('set', $vmid, '--delete', join(',', map { $_->{slot} } @chosen));
@@ -1031,7 +1202,7 @@ sub grow_disks {
 
     my @luns = grep { $_->{slot} = slot_of($vm, $_) } all_luns($conf);
     my %maps = vm_maps($conf);
-    multipathd('resize', 'map', $_) for values %maps;
+    multipathd('resize', 'map', $_->{name}) for values %maps;
     return if !@luns || !vm_running($conf->{vmid});
 
     require PVE::QemuServer::Monitor;
@@ -1055,7 +1226,11 @@ sub cmd_rescan {
     with_lock($vmid, sub {
         my $conf = need_conf($vmid);
         my @errors = refresh($conf, $vm);
-        grow_disks($conf, $vm);
+        if (eval { check_identity($conf, $vm, san_state($conf), attached($vm)); 1 }) {
+            grow_disks($conf, $vm);
+        } else {
+            push @errors, $@;
+        }
         show_luns($conf, $vm);
         die join('', @errors) if @errors;
     });
@@ -1068,8 +1243,8 @@ sub cmd_remove {
     with_lock($vmid, sub {
         my $conf = need_conf($vmid);
         my $vm = {};
-        if (vm_node($vmid)) {
-            $vm = load_vm($vmid);
+        $vm = load_vm($vmid) if vm_node($vmid);
+        if (%$vm) {
             die "VM $vmid is running\n" if vm_running($vmid);
             my @delete = sort keys %{ $vm->{disks} };
             push @delete, 'hookscript' if ($vm->{hookscript} // '') eq $HOOKSCRIPT;
@@ -1086,19 +1261,46 @@ sub cmd_remove {
     return;
 }
 
+# The names of a device for the udev rule: the DEVPATH of a disk or a partition
+# behind a virtual port, or the UUID of a multipath device.  Fails if it does
+# not belong to a VM.
+sub cmd_udev_names {
+    my ($dev) = @_;
+
+    if ($dev =~ /^mpath-npiv-(.+)$/) {
+        info($1);
+        return;
+    }
+    $dev =~ m!/host(\d+)/vport-\1:[^/]*/host(\d+)/rport-([^/]+)/target[^/]*/[\d:]*:(\d+)(?:/|$)!
+        or die "$dev is not behind a virtual port\n";
+    my ($parent, $host, $rport, $lun) = ($1, $2, $3, $4);
+    my ($wwpn, $wwnn) = map { parse_wwn(attr("$FC_HOST/host$host/$_")) // die "host$host has no $_\n" }
+        qw(port_name node_name);
+    die "host$host is not from pve-npiv\n" if attr(marker($wwpn)) !~ /^\d+ $wwnn host$parent$/;
+    my $storage = parse_wwn(attr("$FC_RPORT/rport-$rport/port_name")) // die "rport-$rport has no name\n";
+
+    my $id = read_id("$ROOT/sys" . $dev =~ s!/block/.*!!r);
+    my ($part) = $dev =~ m!/block/[^/]+/[^/]*?(\d+)$!;
+    info(($id eq '' ? 'none' : "$wwnn-$id") . ' ' . path_name($wwpn, $storage, $lun, $id) . ($part ? "_part$part" : ''));
+    return;
+}
+
 my %commands = (
     ports => [\&cmd_ports, 0, 0],
     status => [\&cmd_status, 0, 0],
-    add => [\&cmd_add, 1, 99],
+    add => [\&cmd_add, 1],
     login => [\&cmd_login, 1, 1],
     logout => [\&cmd_logout, 1, 1],
     luns => [\&cmd_luns, 1, 1],
-    attach => [\&cmd_attach, 1, 99],
-    detach => [\&cmd_detach, 2, 99],
+    attach => [\&cmd_attach, 1],
+    detach => [\&cmd_detach, 2],
     rescan => [\&cmd_rescan, 1, 1],
     remove => [\&cmd_remove, 1, 1],
-    # For the installation
+);
+# For the installation and the udev rule
+my %internal = (
     'lvm-filter' => [sub { lvm_filter($_[0] eq 'on') }, 1, 1],
+    'udev-names' => [\&cmd_udev_names, 1, 1],
 );
 
 sub main {
@@ -1114,11 +1316,11 @@ sub main {
         info($VERSION);
         return 0;
     }
-    my $cmd = $commands{$name};
+    my $cmd = $commands{$name} // $internal{$name};
     if ($name =~ /^\d+$/ && @args == 1) {
         $cmd = [sub { hook($name, @_) }, 1, 1];
-    } elsif (!$cmd || @args < $cmd->[1] || @args > $cmd->[2]
-        || ($cmd->[1] && $name ne 'lvm-filter' && $args[0] !~ /^[1-9]\d*$/)) {
+    } elsif (!$cmd || @args < $cmd->[1] || @args > ($cmd->[2] // @args)
+        || ($cmd->[1] && !$internal{$name} && $args[0] !~ /^[1-9]\d*$/)) {
         print STDERR $usage;
         return 2;
     }

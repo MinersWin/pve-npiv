@@ -1,21 +1,25 @@
 # Disks behind the virtual Fibre Channel ports of VMs: they get names in
-# /dev/disk/by-npiv, and the host leaves their contents alone.
+# /dev/disk/by-npiv, and the host leaves their contents alone.  This only
+# applies to the ports that pve-npiv has created.
 #
 # Copyright (c) 2026 Moritz Mantel
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-SUBSYSTEM!="block", GOTO="pve_npiv_end"
 ACTION=="remove", GOTO="pve_npiv_end"
+SUBSYSTEM=="scsi", GOTO="pve_npiv_scsi"
+SUBSYSTEM!="block", GOTO="pve_npiv_end"
 ENV{DM_UUID}=="mpath-npiv-*", GOTO="pve_npiv_map"
 DEVPATH!="*/vport-*/host*/rport-*", GOTO="pve_npiv_end"
 
 # A path to a LUN.  multipathd takes ID_SERIAL to find out which paths belong
 # together, and wants to see ID_WWN.
-PROGRAM="pve-npiv-id %p", ENV{ID_SERIAL}="npiv-%c{1}", ENV{ID_WWN}="%c{1}", SYMLINK:="disk/by-npiv/path/%c{2}"
+PROGRAM!="/usr/sbin/pve-npiv udev-names %p", GOTO="pve_npiv_end"
+SYMLINK:="disk/by-npiv/%c{2}"
+RESULT!="none *", ENV{ID_SERIAL}="npiv-%c{1}", ENV{ID_WWN}="%c{1}"
 GOTO="pve_npiv_shield"
 
 LABEL="pve_npiv_map"
-PROGRAM="pve-npiv-id $env{DM_UUID}", SYMLINK:="mapper/$env{DM_NAME} disk/by-npiv/%c"
+PROGRAM="/usr/sbin/pve-npiv udev-names $env{DM_UUID}", SYMLINK:="mapper/$env{DM_NAME} disk/by-npiv/%c"
 
 # No search for partitions, file systems, RAID, LVM and ZFS, and no other links
 LABEL="pve_npiv_shield"
@@ -24,5 +28,15 @@ ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
 ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1"
 ENV{SYSTEMD_READY}="0"
 OPTIONS:="nowatch"
+GOTO="pve_npiv_end"
+
+# If the host does not look for drivers for new SCSI devices by itself, start
+# that for the LUNs of our ports
+LABEL="pve_npiv_scsi"
+ACTION!="add", GOTO="pve_npiv_end"
+ENV{DEVTYPE}!="scsi_device", GOTO="pve_npiv_end"
+DEVPATH!="*/vport-*/host*/rport-*", GOTO="pve_npiv_end"
+ATTR{[subsystem/scsi]drivers_autoprobe}!="0", GOTO="pve_npiv_end"
+PROGRAM=="/usr/sbin/pve-npiv udev-names %p", ATTR{[subsystem/scsi]drivers_probe}="$kernel"
 
 LABEL="pve_npiv_end"
