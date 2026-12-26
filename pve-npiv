@@ -1315,10 +1315,16 @@ sub cmd_attach {
         my @names = map { $_->{name} } $single ? map { working_path($_) } @luns : @luns;
         wait_disks($conf, $vm, @names);
         my $options = $single ? $PATH_OPTIONS : $DISK_OPTIONS;
+        # QEMU gives the guest a limit for its requests before it knows this size
+        my @large = grep {
+            (attr("$BLOCK/" . link_target(working_path($_)->{name}) . '/queue/logical_block_size') || 512) != 512
+        } $single ? @luns : ();
         qm_set($vmid, $vm, map { ('--scsi' . shift(@free), "/dev/disk/by-npiv/$_,$options") } @names);
         complain("the VM uses the SCSI controller '" . ($vm->{scsihw} // 'lsi') . "'. virtio-scsi-single is the"
             . ' better choice for these disks if the guest has a driver for it')
             if ($vm->{scsihw} // 'lsi') !~ /^virtio/;
+        complain('the blocks of LUN ' . join(', ', map { $_->{lun} } @large) . ' do not have 512 bytes. With QEMU 11.1,'
+            . " large requests of the guest can fail, see 'Persistent reservations' in the README") if @large;
     });
     return;
 }

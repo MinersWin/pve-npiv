@@ -35,6 +35,8 @@ fails() {
 }
 # has TEXT FILE PATTERN: the file has a line like this
 has() { cp "$2" "$R/out" 2>/dev/null; if grep -q -e "$3" "$2"; then ok "$1"; else bad "$1"; fi; }
+# hasnt TEXT FILE PATTERN: no line of the file is like this
+hasnt() { cp "$2" "$R/out" 2>/dev/null; if [ -e "$2" ] && ! grep -q -e "$3" "$2"; then ok "$1"; else bad "$1"; fi; }
 
 put() { mkdir -p "$(dirname "$R/$1")"; echo "$2" > "$R/$1"; }
 
@@ -86,7 +88,7 @@ kernel_create() {
             put "sys$s/block/$disk/size" 2097152
             put "sys$s/vendor" ACME
             put "sys$s/model" DISK
-            mkdir -p "$R/sys/block/$disk"
+            put "sys/block/$disk/queue/logical_block_size" "$(cat "$R/block_size")"
             put "dev/$disk" disk
             udev "$s/block/$disk"
         done < "$R/luns.$1"
@@ -222,6 +224,7 @@ EOF2
 chmod 755 "$R"/bin/*
 put proc/sys/kernel/hostname pve1
 put rport_state Online
+put block_size 512
 mkdir -p "$R/udev"
 printf 'devices {\n}\n' | { mkdir -p "$R/etc/lvm"; cat > "$R/etc/lvm/lvm.conf"; }
 rule=usr/lib/udev/rules.d/57-pve-npiv.rules
@@ -277,11 +280,21 @@ is "detach by number" "$tool" detach 100 2
 is "detach removes the disk" qm_was "set 100 --delete scsi1"
 has "multipathd forgets the disk" "$R/multipath.log" "^-w npiv-$wwnn-naa.b$"
 is "attach with reservations" "$tool" attach 100 --reservations naa.b
+hasnt "nothing to say about its blocks" "$R/out" "do not have 512 bytes"
 is "this disk has one path" \
     qm_was "set 100 --scsi1 $d/path/$p0-$storage-lun-2-naa.b,backup=0,scsiblock=1,shared=1"
 single=$(sed -n 's/^scsi1: \([^,]*\),.*/\1/p' "$R/$vmdir/100.conf")
 is "detach by the disk in the VM" "$tool" detach 100 scsi1
 is "detach removes the disk" qm_was "set 100 --delete scsi1"
+put block_size 4096
+is "attach with reservations, 4096 bytes per block" "$tool" attach 100 --reservations naa.b
+has "it warns about large requests" "$R/out" "the blocks of LUN 2 do not have 512 bytes"
+is "the disk is attached" qm_was "set 100 --scsi1 $single,backup=0,scsiblock=1,shared=1"
+is "detach it" "$tool" detach 100 2
+is "attach without reservations" "$tool" attach 100 2
+hasnt "normal disks can have such blocks" "$R/out" "do not have 512 bytes"
+is "detach it again" "$tool" detach 100 2
+put block_size 512
 fails "detach of a disk that is not attached" "no LUN scsi2" "$tool" detach 100 scsi2
 is "logout" "$tool" logout 100
 is "no virtual port is left" no_vports
@@ -483,7 +496,7 @@ fails "attach with it" "has not created it" "$tool" attach 100
 is "it stays" [ "$(vports)" -eq 1 ]
 is "luns" "$tool" luns 100
 has "luns shows that it is not ours" "$R/out" "^port0.*not from pve-npiv"
-is "its disks do not belong to the VM" lacks "naa.a .* of " "$R/out"
+hasnt "its disks do not belong to the VM" "$R/out" "naa.a .* of "
 delete_foreign "$p0" "$wwnn"
 foreign "$p0" 2000000000000099
 fails "a virtual port with another node name" "has not created it" start 100
@@ -689,7 +702,7 @@ is "no virtual port was created" no_vports
 printf 'devices {\n}\n' > "$lvm"
 mv "$R/etc/lvm/lvmlocal.conf" "$R/lvmlocal"
 is "LVM filter before there is lvmlocal.conf" "$tool" lvm-filter on
-is "there is no message of LVM" lacks "not found" "$R/out"
+hasnt "there is no message of LVM" "$R/out" "not found"
 cp "$lvm" "$R/lvm.old"
 mv "$R/lvmlocal" "$R/etc/lvm/lvmlocal.conf"
 fails "LVM filter after that" "Put it at the beginning of the list yourself" "$tool" lvm-filter on

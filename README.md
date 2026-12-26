@@ -189,9 +189,13 @@ The commands of the guest then go directly to the LUN. A reservation belongs to
 one path, so this disk has only one: if the path fails, the guest gets I/O errors
 and the cluster has to move to its other node.
 
-Because of errors in QEMU 11.1, there are two things you must not do with such a
-VM. A VM that only has normal disks is not affected.
+Because of errors in QEMU 11.1, such a VM has some restrictions. A VM that only has
+normal disks is not affected.
 
+- If the LUN has blocks of 4096 bytes, large requests of the guest can fail with I/O
+  errors, because QEMU tells the guest a limit that is eight times too high.
+  `pve-npiv attach` tells you if a LUN does not have blocks of 512 bytes. See
+  [below](#luns-with-blocks-of-4096-bytes) for what to do in the guest.
 - Do not hibernate it (`qm suspend 100 --todisk 1`). If the guest has registered
   a key for reservations, the VM cannot be resumed. You then have to discard the
   saved state with `qm set 100 --delete vmstate`, and for the guest that is like a
@@ -201,8 +205,30 @@ VM. A VM that only has normal disks is not affected.
   cluster moves to the other node. If the guest takes over a reservation at this
   moment, QEMU can hang, and you have to end it with `qm stop 100`.
 
-There is no warning, because Proxmox VE does not run a hookscript before it pauses
-or hibernates a VM.
+There is no warning before you pause or hibernate a VM, because Proxmox VE does not
+run a hookscript then.
+
+### LUNs with blocks of 4096 bytes
+
+A Linux guest gets the correct limit when it reads the properties of the disk again:
+
+```sh
+echo 1 > /sys/block/sdX/device/rescan
+```
+
+This is necessary each time the VM was started or the disk was attached, before the
+guest uses the disk. If only the guest reboots and QEMU keeps running, the limit
+stays correct, but `qm reboot` starts a new QEMU. With this udev rule, for example in
+`/etc/udev/rules.d/90-rescan.rules` in the guest, it happens by itself:
+
+```
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd*", ENV{DEVTYPE}=="disk", ATTR{queue/logical_block_size}=="4096", ATTR{device/rescan}="1"
+```
+
+To check the limit, compare `/sys/block/sdX/queue/max_sectors_kb` in the guest with
+the disk on the host that the link in `/dev/disk/by-npiv/path` leads to. The value in
+the guest must not be greater than `max_sectors_kb` there, and not greater than four
+times `max_segments`. Both are in `/sys/block/sdX/queue` and depend on the adapter.
 
 ## The host and the contents of the LUNs
 
