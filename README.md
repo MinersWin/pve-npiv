@@ -142,6 +142,10 @@ pve-npiv detach 100 scsi1
 pve-npiv attach 100 5
 ```
 
+If disks are missing in the option `hotplug` of the VM, Proxmox VE cannot remove
+them while the VM is running. `detach` then ends with an error, and you have to
+stop the VM before you use the number again.
+
 You cannot attach a LUN if the storage system does not report a WWID for it. There
 would be no way to notice such a change.
 

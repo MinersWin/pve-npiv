@@ -135,6 +135,10 @@ while [ $# -gt 0 ]; do
         ;;
     --delete)
         log="$log $1 $2"
+        if [ -e "$PVE_NPIV_ROOT/no_hotplug" ]; then
+            printf '\n[PENDING]\ndelete: %s\n' "$2" >> "$conf"
+            set -- "$1" ""
+        fi
         for key in $(echo "$2" | tr , ' '); do sed -i "/^$key:/d" "$conf"; done
         ;;
     --*)
@@ -273,6 +277,24 @@ is "start with ports that are left over" start 100
 is "luns" "$tool" luns 100
 has "luns shows the disks of the VM" "$R/out" "2 of 2 *scsi0$"
 has "luns shows a disk with one path" "$R/out" "2 of 2 *scsi3 (one path)$"
+# The disk stays in the running VM if hotplug is turned off
+cp "$R/$vmdir/100.conf" "$R/saved"
+touch "$R/no_hotplug"
+: > "$R/multipath.log"
+fails "detach without hotplug" "VM 100 uses scsi0 until you stop it" "$tool" detach 100 scsi0
+has "it warns about the number" "$R/out" "Until then, do not use the number of this LUN"
+is "the multipath device stays" grep -qx "mpath-npiv-$wwnn-naa.a" "$R"/sys/block/dm-*/dm/uuid
+is "multipathd does not forget the disk" [ ! -s "$R/multipath.log" ]
+cp "$R/saved" "$R/$vmdir/100.conf"
+fails "detach of a disk with one path without hotplug" "VM 100 uses scsi3 until you stop it" "$tool" detach 100 scsi3
+rm "$R/no_hotplug"
+cp "$R/saved" "$R/$vmdir/100.conf"
+is "detach the disk with one path" "$tool" detach 100 scsi3
+touch "$R/busy"
+fails "detach while the host uses the disk" "still in use on this host" "$tool" detach 100 scsi0
+has "it warns about the number" "$R/out" "Until then, do not use the number of this LUN"
+rm "$R/busy"
+cp "$R/saved" "$R/$vmdir/100.conf"
 put run/qemu-server/100.pid 4711
 mkdir -p "$R/proc/4711"
 echo /usr/bin/kvm -id 100 -name x | tr ' ' '\0' > "$R/proc/4711/cmdline"

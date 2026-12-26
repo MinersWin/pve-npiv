@@ -105,6 +105,13 @@ maps() { grep -l "$(wwn "$1" wwnn)" /sys/block/dm-*/dm/uuid; }
 # sizes of the disks in the guest in MiB, the smallest first
 disks() { guest "$1" "lsblk -dbno TYPE,SIZE | awk '\$1 == \"disk\" {print \$2 / 1048576}' | sort -n | xargs"; }
 is() { echo "$1"; [ "${1% }" = "$2" ]; }
+# detach_later LUN BYTES: Proxmox VE cannot remove it from the running VM
+detach_later() {
+    qm set $A --hotplug network,usb > /dev/null
+    check "detach of LUN $1 without hotplug is an error" refused "uses scsi3 until you stop it" pve-npiv detach $A "$1"
+    check "the guest still has LUN $1" guest $A "lsblk -dbno SIZE | grep -x ' *$2'"
+    qm set $A --delete hotplug > /dev/null
+}
 
 setup() {
     [ -e /sys/class/net/fc0 ] || san up
@@ -310,6 +317,7 @@ reservations() {
         sg_persist -o -A -K 0xbbbb -S 0xaaaa -T 5 \$x && dd if=/dev/zero of=\$x bs=4k count=1 oflag=direct"
     check "VM $A cannot write any more" guest $A "$a ! dd if=/dev/zero of=\$x bs=4k count=1 oflag=direct"
     guest $B "$a sg_persist -o -C -K 0xbbbb \$x" > /dev/null
+    detach_later 5 33554432
     check "detach the LUN from VM $A" pve-npiv detach $A 5
     check "detach the LUN from VM $B" pve-npiv detach $B 5
     unmap $A 5
@@ -360,6 +368,7 @@ change() {
     check "the guest sees the new size" guest $A "lsblk -dbno SIZE | grep -x ' *$((300 << 20))'"
     check "the guest reads the end of the disk" guest $A \
         "dd if=/dev/\$(lsblk -dbno NAME,SIZE | awk '\$2 == $((300 << 20)) {print \$1}') bs=1M skip=299 | wc -c | grep $((1 << 20))"
+    detach_later 7 $((300 << 20))
     check "detach it from the running VM" pve-npiv detach $A 7
     sleep 1
     check "the guest does not see it any more" guest $A "! lsblk -dbno SIZE | grep -x ' *$((300 << 20))'"

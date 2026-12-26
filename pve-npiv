@@ -1286,11 +1286,19 @@ sub cmd_detach {
         } sort keys %{ $vm->{disks} };
         my @chosen = select_luns(\@luns, @args);
         qm_set($vmid, $vm, '--delete', join(',', map { $_->{slot} } @chosen));
+        my $now = load_vm($vmid)->{disks};
+        my @errors;
         for my $lun (@chosen) {
+            if ($now->{ $lun->{slot} }) {
+                push @errors, "VM $vmid uses $lun->{slot} until you stop it. Proxmox VE cannot remove this disk while"
+                    . " the VM is running, see its option 'hotplug'\n";
+                next;
+            }
             forget_map($lun->{name});
-            next if eval { remove_map($conf, $lun->{name}); 1 };
-            complain("$lun->{slot} is still in use, it goes away when the VM stops");
+            push @errors, $@ if !eval { remove_map($conf, $lun->{name}); 1 };
         }
+        die join('', @errors) . 'Until then, do not use the number of this LUN for another one on the storage system.'
+            . " The other LUN would be overwritten\n" if @errors;
     });
     return;
 }
